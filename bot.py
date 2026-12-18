@@ -2843,11 +2843,17 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
     caption (queue row done/failed). Student sees exactly the old sequence;
     queue info stays internal/group-only."""
     async def _edit_cap(t):
+        # Race guard (2026-12-18 bug): deliver marks the row done BEFORE
+        # its final caption+keyboard edit. Never progress-edit after that,
+        # or this edit overwrites the final caption and strips the
+        # inline keyboard (edit_caption without reply_markup).
+        if await _db(_queue_status, qid) in ('done', 'failed'):
+            return
         await message.edit_caption(caption=t)
     prog = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
     try:
-        for i in range(180):  # max ~30 min
-            await asyncio.sleep(3 if i == 0 else 10)
+        for i in range(900):  # max ~30 min
+            await asyncio.sleep(2)
             status = await _db(_queue_status, qid)
             if status != 'pending':
                 # Claimed/done/failed: drop from in-memory pending count so
@@ -2859,6 +2865,10 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
         pass
     finally:
         prog.cancel()
+        try:
+            await prog
+        except Exception:
+            pass
 
 
 def _mcq_cache_lookup(file_unique_id: str, prompt_type: str):

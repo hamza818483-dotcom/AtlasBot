@@ -505,13 +505,41 @@ def _claim_one_queue_row():
         if not r.data:
             return None
         row = r.data[0]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        # Heartbeat marked server-side at claim (2026-12-18 speed): the wake
+        # agent no longer spends a tool round-trip on a heartbeat call;
+        # recovery measures stuck time from claimed_at instead.
         u = (client.table('atlasbot_queue')
-             .update({'status': 'working', 'last_heartbeat_at': None,
-                      'claimed_at': datetime.now(timezone.utc).isoformat()})
+             .update({'status': 'working', 'last_heartbeat_at': now_iso,
+                      'claimed_at': now_iso})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
             return u.data[0]
     return None
+
+def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) -> bytes:
+    """Speed: cap oversized document images before the agent reads them
+    (vision models downscale internally anyway; smaller = faster read).
+    Telegram photos are already <=1280px so they pass through untouched.
+    1408 (not 1200) keeps dense Bengali page text clearly readable.
+    Falls back to original bytes on any error."""
+    try:
+        if len(image_bytes) < 350_000:
+            return image_bytes
+        im = Image.open(BytesIO(image_bytes))
+        if max(im.size) <= max_dim:
+            im.close()
+            return image_bytes
+        im = im.convert("RGB")
+        sc = max_dim / max(im.size)
+        im = im.resize((max(1, int(im.size[0] * sc)),
+                        max(1, int(im.size[1] * sc))), Image.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=quality)
+        im.close()
+        return buf.getvalue()
+    except Exception:
+        return image_bytes
 
 @app.post("/api/queue/claim-download")
 async def queue_claim_download(request: Request):
@@ -537,7 +565,7 @@ async def queue_claim_download(request: Request):
             file_path = gf.json()["result"]["file_path"]
             img = await client.get(
                 f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
-            image_b64 = base64.b64encode(img.content).decode()
+            image_b64 = base64.b64encode(_claim_shrink(img.content)).decode()
     except Exception as e:
         print(f"claim-download image fetch failed q{row['id']}: {e}")
     keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
@@ -545,14 +573,15 @@ async def queue_claim_download(request: Request):
             'created_at', 'claimed_at', 'retry_count')
     return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64}
 
-# Stuck-wake recovery (heartbeat-based): the wake agent's first action is
-# a heartbeat (atlasbot_queue.py heartbeat). No heartbeat within 45s of
-# claim = launch hang (15s proven too short 2026-12-18: 3 retries
-# exhausted, no agent heartbeat arrived in 15s) -> re-queue immediately. Heartbeat present = agent
-# is writing MCQs (cannot heartbeat mid-generation, normal write ~40-65s)
-# -> stuck only after 90s from heartbeat. Re-queue retry_count+1, max 3,
-# then fail with the old-style error caption. Hook calls recover at most
-# every 15s; endpoint throttles to one DB check / 15s.
+# Stuck-wake recovery (claim-time based, 2026-12-18 speed): heartbeat is
+# marked server-side at claim, agent spends no tool call on it. Normal
+# claim->done measured ~61s, so a row still 'working' 100s after claim =
+# stuck (launch hang or dead agent) -> re-queue retry_count+1, max 3, then
+# fail with the old-style error caption. Duplicate delivery stays guarded
+# in deliver (status + retry generation). Trade-off vs old two-tier
+# (45s no-heartbeat): a launch hang is detected at 100s instead of 45s,
+# but every healthy request saves the heartbeat round-trip. Hook calls
+# recover at most every 15s; endpoint throttles to one DB check / 15s.
 _RECOVER_LAST = 0.0
 _RECOVER_GROUP_ID = -1005837164302
 _RECOVER_TOPIC_ID = 27
@@ -560,17 +589,12 @@ _RECOVER_TOPIC_ID = 27
 def _recover_stuck_rows():
     client = get_supabase()
     now = datetime.now(timezone.utc)
-    cutoff = (now - timedelta(seconds=45)).isoformat()
+    cutoff = (now - timedelta(seconds=100)).isoformat()
     r = (client.table('atlasbot_queue').select('*')
          .eq('status', 'working').lt('claimed_at', cutoff)
          .order('id').limit(10).execute())
     requeued, failed = [], []
     for row in (r.data or []):
-        hb = row.get('last_heartbeat_at')
-        if hb:
-            hb_dt = datetime.fromisoformat(str(hb).replace('Z', '+00:00'))
-            if (now - hb_dt).total_seconds() < 90:
-                continue  # agent alive and writing; not stuck yet
         retries = int(row.get('retry_count') or 0)
         if retries >= 3:
             u = (client.table('atlasbot_queue')
@@ -620,7 +644,7 @@ async def _recover_notify(requeued, failed):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (no heartbeat 45s / heartbeat stale 90s). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (working >100s from claim). Key-protected, throttled 15s."""
     import hashlib, queue_state, time as _time
     global _RECOVER_LAST
     key = request.headers.get("x-queue-key", "")
