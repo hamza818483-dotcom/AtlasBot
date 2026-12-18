@@ -471,19 +471,27 @@ JSON only: {"items":[{"question":"...","answer":"...\\n\\n..."}]}"""
 async def health():
     return PlainTextResponse("OK")
 
-def _queue_pending_count() -> int:
+def _queue_pending_ids() -> list:
     client = get_supabase()
-    r = (client.table('atlasbot_queue').select('id', count='exact')
+    r = (client.table('atlasbot_queue').select('id')
          .eq('status', 'pending').execute())
-    return r.count or 0
+    return [row['id'] for row in (r.data or [])]
 
 @app.get("/api/queue/pending")
-async def queue_pending():
-    """Public count-only endpoint for the Muse pickup hook (no row data)."""
-    try:
-        return {"pending": await _db(_queue_pending_count)}
-    except Exception:
-        return {"pending": 0}
+async def queue_pending(resync: int = 0):
+    """Count-only endpoint for the Muse pickup hook (5s poll, no row data).
+
+    Served from in-memory state (queue_state) with ZERO DB queries; the DB
+    is touched only to initialize after startup and to resync at most once
+    per 10 minutes (or on explicit ?resync=1)."""
+    import queue_state
+    if queue_state.needs_resync(force=bool(resync)) and queue_state.begin_resync():
+        try:
+            ids = await _db(_queue_pending_ids)
+            return {"pending": queue_state.finish_resync(ids), "source": "resync"}
+        except Exception:
+            queue_state.abort_resync()
+    return {"pending": queue_state.pending_count(), "source": "memory"}
 
 @app.get("/exam/{cache_id}", response_class=HTMLResponse)
 async def serve_exam(cache_id: str, uid: int = 0, name: str = "", challenger: int = 0):

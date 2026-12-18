@@ -62,6 +62,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 AI_OFF_MSG = "⏸️ MCQ তৈরি এখন সাময়িকভাবে বন্ধ আছে। নতুন সিস্টেম চালু হলে আবার চেষ্টা করুন।"
 
+import queue_state  # in-memory pending count for the 5s pickup poll (no DB)
+
 # Muse queue system: image + type button -> queue row -> Muse makes MCQs.
 QUEUE_GROUP_ID = -1005837164302  # "Request Update" group
 QUEUE_TOPIC_ID = 27  # "User Requests" topic, Request Update group (verified live 2026-12-18)
@@ -2793,6 +2795,7 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
             return qid, (ahead.count or 0) + 1, True
         raise
     qid = ins.data[0]['id']
+    queue_state.note_enqueued(qid)
     ahead = (client.table('atlasbot_queue').select('id', count='exact')
              .in_('status', ['pending', 'working']).lt('id', qid).execute())
     return qid, (ahead.count or 0) + 1, False
@@ -2841,6 +2844,10 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
         for _ in range(180):  # max ~30 min
             await asyncio.sleep(10)
             status = await _db(_queue_status, qid)
+            if status != 'pending':
+                # Claimed/done/failed: drop from in-memory pending count so
+                # the 5s poll stops waking Muse for this row.
+                queue_state.note_left_pending(qid)
             if status in ('done', 'failed'):
                 break
     except asyncio.CancelledError:
