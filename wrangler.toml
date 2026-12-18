@@ -2,15 +2,8 @@ name = "atlas-bot-proxy"
 main = "worker.js"
 compatibility_date = "2024-01-01"
 
+# D1 only — worker.js serves POST /d1/query for storage.py.
 [[d1_databases]]
 binding = "DB"
 database_name = "atlasbot-db"
 database_id = "9b866cf1-d4e8-440c-a2f8-33f2b826e383"
-
-[[r2_buckets]]
-binding = "IMG_BUCKET"
-bucket_name = "atlasbot-qbm-images"
-
-[assets]
-directory = "./"
-binding = "ASSETS"

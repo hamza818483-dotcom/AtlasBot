@@ -475,7 +475,7 @@ async def handle_menu_pending(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         item = await _get_item(item_id)
         mcqs = json.loads(item["csv_data"])[:count] if item and item.get("csv_data") else []
-        from bot import save_mcq, GH_PAGES_EXAM_URL, clean_mcq_options, apply_tag_exp
+        from bot import save_mcq, RENDER_URL, clean_mcq_options, apply_tag_exp
         norm_mcqs = [{
             "question": m.get("question", ""),
             "options": m.get("options", []),
@@ -485,7 +485,7 @@ async def handle_menu_pending(update: Update, context: ContextTypes.DEFAULT_TYPE
         selected = apply_tag_exp(clean_mcq_options(norm_mcqs))
         quiz_id = await save_mcq(user_id=uid, mcqs=selected, source_type="menu", prompt_type="prompt_1",
                                   image_file_id=None, chat_id=None, message_id=None)
-        web_link = f"{GH_PAGES_EXAM_URL}?id={quiz_id}&uid={uid}"
+        web_link = f"{RENDER_URL}/exam/{quiz_id}?uid={uid}"
 
         kb = InlineKeyboardMarkup([
             [

@@ -27,9 +27,8 @@ from PIL import Image
 # ============================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-CF_WORKER_URL = os.getenv("CF_WORKER_URL", "https://atlas-bot-proxy.hamza818483.workers.dev").rstrip("/")
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", os.getenv("RENDER_URL", "https://atlasbot-q4f4.onrender.com")).rstrip("/")
-BASE_URL = os.getenv("PUBLIC_BASE_URL", os.getenv("BASE_URL", "https://atlasbot-q4f4.onrender.com")).rstrip("/")
+PUBLIC_BASE_URL = os.getenv("RENDER_URL", "https://atlasbot-q4f4.onrender.com").rstrip("/")
+BASE_URL = PUBLIC_BASE_URL
 AI_OFF_MSG = "⏸️ MCQ তৈরি এখন সাময়িকভাবে বন্ধ আছে। নতুন সিস্টেম চালু হলে আবার চেষ্টা করুন।"
 
 SUPABASE_URL = "https://wbdyjpjbczfunyhhmtry.supabase.co"
@@ -271,7 +270,7 @@ def delete_bookmark_from_db(user_id: int, cache_id: str, question_index: int) ->
 # ============================================================
 
 async def _tg_file_bytes(file_id: str) -> Optional[bytes]:
-    print(f"[tg-file] start, file_id={file_id[:20]}..., BOT_TOKEN_set={bool(BOT_TOKEN)}, CF_WORKER_URL={CF_WORKER_URL}")
+    print(f"[tg-file] start, file_id={file_id[:20]}..., BOT_TOKEN_set={bool(BOT_TOKEN)}")
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             # Step 1: getFile → path
@@ -282,16 +281,7 @@ async def _tg_file_bytes(file_id: str) -> Optional[bytes]:
             file_data = file_resp.json()
             if file_data.get('ok'):
                 file_path = file_data['result']['file_path']
-                # Step 2: CF Worker /tg-file with path param
-                r = await client.get(
-                    f"{CF_WORKER_URL}/tg-file",
-                    params={"path": file_path},
-                    headers={"X-Bot-Token": BOT_TOKEN}
-                )
-                print(f"[tg-file] CF Worker /tg-file status={r.status_code}, content_len={len(r.content) if r.content else 0}")
-                if r.status_code == 200 and r.content:
-                    return r.content
-                # Step 3: Direct download fallback
+                # Step 2: Direct download from Telegram
                 img_resp = await client.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
                 print(f"[tg-file] direct download status={img_resp.status_code}")
                 if img_resp.status_code == 200 and img_resp.content:
@@ -311,7 +301,7 @@ async def _tg_send_message(chat_id: int, text: str, reply_to: int = None,
         payload["allow_sending_without_reply"] = True
     if parse_mode:
         payload["parse_mode"] = parse_mode
-    url = f"{CF_WORKER_URL}/bot{BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             r = await client.post(url, json=payload)
@@ -1391,7 +1381,7 @@ def generate_exam_html(cache_id: str, data: Dict, uid: int = 0, name: str = "", 
         "tag": tag, "page": page, "imageFileId": image_file_id, "isNewGen": is_new_gen,
         "mcqs": mcqs, "negPerWrong": NEGATIVE_MARK, "secPerQ": SEC_PER_QUESTION,
         "hasSource": bool(chat_id and message_id), "promptDisplay": prompt_display,
-        "hfSpaceUrl": PUBLIC_BASE_URL,
+        "baseUrl": PUBLIC_BASE_URL,
         "challengerId": challenger,
         "websiteUrl": "https://atlascourses.com",
         "youtubeUrl": "https://www.youtube.com/@atlasprep",
@@ -1677,7 +1667,7 @@ function init() {
         if (CFG.imageFileId) {
             const preImg = document.getElementById('preSrcImg');
             if (preImg) {
-                preImg.src = CFG.hfSpaceUrl + '/api/tg-image/' + encodeURIComponent(CFG.imageFileId);
+                preImg.src = CFG.baseUrl + '/api/tg-image/' + encodeURIComponent(CFG.imageFileId);
                 preImg.style.display = 'block';
                 preImg.onerror = () => { preImg.style.display = 'none'; };
             }

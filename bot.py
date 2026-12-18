@@ -67,29 +67,10 @@ SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJ
 SUPABASE_BACKUP_URL = os.getenv("SUPABASE_BACKUP_URL", "").rstrip("/")
 SUPABASE_BACKUP_KEY = os.getenv("SUPABASE_BACKUP_KEY", "")
 
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", os.getenv("RENDER_URL", "https://atlasbot-q4f4.onrender.com"))
-CF_WORKER_URL = "https://atlas-bot-proxy.hamza818483.workers.dev"
-D1_TOKEN = os.environ.get("D1_TOKEN", "")
-# v4.3: GitHub Pages exam link — CF/Render duitai fail korleo page static
-# host theke load hoy, bhitorer JS nijei Render->CF->Supabase try kore.
-GH_PAGES_EXAM_URL = os.environ.get("GH_PAGES_EXAM_URL", "https://hamza818483-dotcom.github.io/AtlasBot/exam.html")
-# Outbound Telegram API calls (base_url/base_file_url) specifically — separate from
-# CF_WORKER_URL because *.workers.dev is blocked from inside the HF Space container.
-# atlas-bot-proxy-pages.pages.dev is a full 1:1 mirror of worker.js (D1 query, webhook,
-# file proxy, sendDocument, and the general Telegram proxy all included) — same domain
-# already configured as CF_D1_URL for storage.py's D1 queries, confirming it's reachable
-# from the HF Space. Defaults here, but overridable via env var without a code change.
-CF_TG_API_URL = os.getenv("CF_TG_API_URL", "https://atlas-bot-proxy-pages.pages.dev")
-# Dual-platform fallback (mirrors QuizBot's pattern): if RUNNING_ON=Render or
-# RENDER_URL is set, the bot is running on Render, which CAN reach
-# api.telegram.org directly (no workers.dev block there, unlike HF Space) —
-# so webhook/API calls go straight to Telegram instead of through the CF
-# proxy. This gives a backup deployment target if HF Space or the CF proxy
-# ever goes down. Defaults are empty/unset, so existing HF-only deployments
-# are completely unaffected unless these env vars are explicitly configured.
-RUNNING_ON = os.getenv("RUNNING_ON", "")
-RENDER_URL = os.getenv("RENDER_URL", "").rstrip("/")
-IS_RENDER = (RUNNING_ON == "Render") or bool(RENDER_URL and "onrender.com" in RENDER_URL)
+# Single deployment: Render only (atlasbot-q4f4).
+# Telegram API is reached directly, no proxy.
+RENDER_URL = os.getenv("RENDER_URL", "https://atlasbot-q4f4.onrender.com").rstrip("/")
+PUBLIC_BASE_URL = RENDER_URL
 
 DEFAULT_TIMER = 30
 DEFAULT_FREE_LIMIT = 3
@@ -1226,7 +1207,7 @@ def mcq_set_keyboard(quiz_id: str, user_id: int = 0) -> List[List[InlineKeyboard
         challenger_param = f"&challenger={challenge['sender_id']}"
     return [
         [InlineKeyboardButton("📊 Poll Solve", callback_data=f"poll_{quiz_id}"), InlineKeyboardButton("📝 Quiz Solve", callback_data=f"quiz_{quiz_id}")],
-        [InlineKeyboardButton("🌐 Website Exam", url=f"{GH_PAGES_EXAM_URL}?id={quiz_id}&uid={user_id}{challenger_param}")],
+        [InlineKeyboardButton("🌐 Website Exam", url=f"{RENDER_URL}/exam/{quiz_id}?uid={user_id}{challenger_param}")],
         # v5.27: browser-side PDF view — opens inline in the browser tab via
         # exam_server's /api/premium-pdf/{cache_id} (Content-Disposition:
         # inline), NOT sent as a Telegram document by the bot.
@@ -2002,7 +1983,7 @@ async def cmd_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             text = f"📦 MCQ Set #{i+1}\n📝 {count} টি প্রশ্ন\n📋 Type: {prompt_name}\n🔄 Source: {mcq_data.get('source_type','text')}\n📅 {created_str}"
             keyboard = [
                 [InlineKeyboardButton("📊 Poll Solve", callback_data=f"poll_{quiz_id}"), InlineKeyboardButton("📝 Quiz Solve", callback_data=f"quiz_{quiz_id}")],
-                [InlineKeyboardButton("🌐 Website Exam", url=f"{GH_PAGES_EXAM_URL}?id={quiz_id}&uid={user_id}")],
+                [InlineKeyboardButton("🌐 Website Exam", url=f"{RENDER_URL}/exam/{quiz_id}?uid={user_id}")],
                 [InlineKeyboardButton("📄 PDF", url=f"https://hamza818483-dotcom.github.io/AtlasBot/premium-pdf.html?id={quiz_id}")],
                 [InlineKeyboardButton("🗑️ Delete", callback_data=f"del_{quiz_id}"), share_button(quiz_id, user_id)],
             ]
@@ -2922,7 +2903,7 @@ async def handle_qbm_extract(query, quiz_id: str, user) -> None:
         pass
     kb = [
         [InlineKeyboardButton("📊 Poll Solve", callback_data=f"poll_{new_quiz_id}"), InlineKeyboardButton("📝 Quiz Solve", callback_data=f"quiz_{new_quiz_id}")],
-        [InlineKeyboardButton("🌐 Website Exam", url=f"{GH_PAGES_EXAM_URL}?id={new_quiz_id}&uid={user.id}")],
+        [InlineKeyboardButton("🌐 Website Exam", url=f"{RENDER_URL}/exam/{new_quiz_id}?uid={user.id}")],
         [InlineKeyboardButton("📄 PDF", url=f"https://hamza818483-dotcom.github.io/AtlasBot/premium-pdf.html?id={new_quiz_id}")],
     ]
     await query.message.reply_text(
@@ -3830,7 +3811,7 @@ async def _start_practice_set(message, user, mode: str, count_text: str, mcqs_ov
     emoji = "🚀" if mode in ('random', 'bookmark') else "⚡"
     keyboard = [
         [InlineKeyboardButton("📝 Quiz Solve", callback_data=f"quiz_{quiz_id}"), InlineKeyboardButton("📊 Poll Solve", callback_data=f"poll_{quiz_id}")],
-        [InlineKeyboardButton("🌐 Website Exam", url=f"{GH_PAGES_EXAM_URL}?id={quiz_id}&uid={user_id}")],
+        [InlineKeyboardButton("🌐 Website Exam", url=f"{RENDER_URL}/exam/{quiz_id}?uid={user_id}")],
         [share_button(quiz_id, user_id)],
     ]
     await message.reply_text(
@@ -4568,8 +4549,8 @@ async def daily_reset_scheduler() -> None:
 
 async def cmd_whcheck(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner-only: Telegram-কে সরাসরি জিজ্ঞেস করে বর্তমানে কোন URL-এ
-    webhook active আছে — এটা দিয়েই নিশ্চিত হওয়া যায় main নাকি backup
-    service আসলে traffic পাচ্ছে (guess না করে)।"""
+    webhook active আছে — traffic ঠিক Render service-এ আসছে কিনা
+    নিশ্চিত হওয়ার জন্য (guess না করে)।"""
     user = get_user_info(update)
     if not is_admin(user['user_id']):
         await update.message.reply_text("❌ এই কমান্ড শুধু Owner ব্যবহার করতে পারবেন।")
@@ -4894,12 +4875,8 @@ async def set_bot_commands() -> None:
 async def setup_bot() -> None:
     global application, BOT_USERNAME
     log("🚀 Setting up bot application...")
-    # ConnectError/TLS handshake failures (httpx start_tls) were happening when
-    # the bot tried to reach the Cloudflare Worker proxy from inside the HF
-    # Space container — the same failure pattern already fixed for the
-    # Supabase client by disabling HTTP/2 and keepalive. Applying the same
-    # fix here via a custom HTTPXRequest, since ApplicationBuilder's default
-    # transport doesn't otherwise let us configure http2/keepalive.
+    # Custom HTTPXRequest: HTTP/1.1 + no keepalive avoids TLS handshake
+    # failures seen with the default transport.
     request_kwargs = dict(
         connection_pool_size=16,
         connect_timeout=30,
@@ -4911,13 +4888,7 @@ async def setup_bot() -> None:
     bot_request = HTTPXRequest(**request_kwargs)
     get_updates_request = HTTPXRequest(**request_kwargs)
     builder = ApplicationBuilder().token(BOT_TOKEN)
-    if IS_RENDER:
-        # Render এ আছি — Telegram API সরাসরি reach করা যায়, proxy লাগে না।
-        # base_url() না দিলে python-telegram-bot নিজে থেকেই
-        # https://api.telegram.org ব্যবহার করে (লাইব্রেরির ডিফল্ট)।
-        log(f"🟡 Running on Render — using direct Telegram API (no proxy)")
-    else:
-        builder = builder.base_url(f"{CF_TG_API_URL}/bot").base_file_url(f"{CF_TG_API_URL}/file/bot")
+    # Render reaches api.telegram.org directly — no proxy base_url.
     application = (
         builder
         .request(bot_request)
@@ -4965,110 +4936,8 @@ async def setup_bot() -> None:
     # cross_bot_watchdog_task disabled — cross-bot alerts not needed
     # asyncio.create_task(_supervised(cross_bot_watchdog_task, "cross_bot_watchdog_task"))
     asyncio.create_task(_supervised(checkin_scheduler, "checkin_scheduler"))
-    asyncio.create_task(_supervised(cf_proxy_health_check_scheduler, "cf_proxy_health_check_scheduler"))
     asyncio.create_task(_supervised(_ram_guard_task, "_ram_guard_task"))
     log("✅ Bot setup complete!")
-
-# ============================================================
-# SECTION 22B: CF PROXY HEALTH-CHECK / AUTO-FAILOVER TO RENDER
-# ============================================================
-
-_failover_active = False  # true হলে মানে webhook ইতিমধ্যে Render-এ switch হয়ে আছে
-
-async def cf_proxy_health_check_scheduler() -> None:
-    """
-    ⚠️ PRIMARY failover এখন .github/workflows/watchdog-failover.yml দিয়ে হয় —
-    GitHub Actions থেকে সরাসরি api.telegram.org-এ setWebhook করে, CF/HF
-    কোনোটার ওপর নির্ভর না করেই, প্রতি ৫ মিনিটে। কারণ: CF proxy down থাকলে
-    HF Space নিজে Telegram-কে কিছুই বলতে পারে না (CF-ই একমাত্র outbound
-    path, api.telegram.org সরাসরি HF থেকে blocked) — তাই HF-সাইড এই
-    scheduler কখনোই pure CF-down অবস্থায় নির্ভরযোগ্যভাবে কাজ করতে পারবে না।
-
-    এই function শুধু best-effort secondary হিসেবে রাখা হয়েছে (Render
-    instance যদি জাগ্রত থাকে আর এর /internal/failover-setwebhook
-    endpoint reachable হয়, সেই বিশেষ ক্ষেত্রে এটাও কাজ করতে পারে) —
-    কিন্তু আসল ভরসা GitHub Actions watchdog।
-    """
-    global _failover_active
-    if IS_RENDER or not RENDER_URL:
-        return
-    log("🩺 CF proxy health-check scheduler started")
-    consecutive_failures = 0
-    FAILURE_THRESHOLD = 3
-    CHECK_INTERVAL = 120  # সেকেন্ড
-
-    while True:
-        await asyncio.sleep(CHECK_INTERVAL)
-        try:
-            import httpx as _hx
-            async with _hx.AsyncClient(timeout=15) as _c:
-                r = await _c.get(f"{CF_TG_API_URL}/bot{BOT_TOKEN}/getMe")
-            ok = r.status_code == 200 and r.json().get("ok")
-        except Exception as e:
-            ok = False
-            log_error(f"[Failover] CF proxy health-check error: {e}")
-
-        if ok:
-            if consecutive_failures > 0:
-                log("✅ CF proxy recovered")
-            consecutive_failures = 0
-            if _failover_active:
-                # CF proxy আবার সুস্থ — webhook ফিরিয়ে আনা হচ্ছে
-                if await _switch_webhook(f"{CF_WORKER_URL}/webhook/{BOT_TOKEN}"):
-                    _failover_active = False
-                    log("🟢 Webhook switched back to CF proxy")
-        else:
-            consecutive_failures += 1
-            log_error(f"[Failover] CF proxy health-check failed ({consecutive_failures}/{FAILURE_THRESHOLD})")
-            if consecutive_failures >= FAILURE_THRESHOLD and not _failover_active:
-                if await _trigger_render_self_failover():
-                    _failover_active = True
-                    log(f"🟡 CF proxy down — Render switched its own webhook to itself")
-                else:
-                    log_error("[Failover] Could not reach Render to self-switch webhook — both paths unreachable")
-
-async def _trigger_render_self_failover() -> bool:
-    """v4.1: CF proxy পুরোপুরি down থাকলে HF নিজে Telegram-কে setWebhook
-    বলতে পারে না (proxy-ই একমাত্র outbound path), তাই Render-কে সরাসরি
-    (onrender.com domain, CF-independent) request পাঠিয়ে বলা হয় নিজের
-    webhook নিজে set করে নিতে — Render api.telegram.org সরাসরি reach
-    করতে পারে।"""
-    if not RENDER_URL:
-        return False
-    import httpx as _hx
-    try:
-        async with _hx.AsyncClient(timeout=20) as _c:
-            r = await _c.post(
-                f"{RENDER_URL}/internal/failover-setwebhook",
-                headers={"X-Bot-Token": BOT_TOKEN}
-            )
-        return r.status_code == 200
-    except Exception as e:
-        log_error(f"[Failover] _trigger_render_self_failover failed: {e}")
-        return False
-
-async def _switch_webhook(new_url: str) -> bool:
-    """setWebhook শুধু CF proxy দিয়েই চেষ্টা করা হয় — HF Space থেকে
-    api.telegram.org-এ সরাসরি call নিশ্চিতভাবে blocked, তাই direct
-    চেষ্টা করার কোনো মানে নেই (সবসময়ই fail করবে)।
-
-    ⚠️ সীমাবদ্ধতা: CF proxy যদি পুরোপুরি unreachable হয় (পুরো
-    pages.dev domain down/DNS fail, শুধু /bot{token} রুটে নির্দিষ্ট
-    সমস্যা না), তাহলে HF Space থেকে Telegram-কে webhook switch করতে
-    বলার কোনো উপায়ই নেই — কারণ proxy-ই একমাত্র outbound path। এই
-    ক্ষেত্রে failover সফল হবে না, এবং bot ম্যানুয়ালি ঠিক করা পর্যন্ত
-    অফলাইন থাকবে। এই ফাংশন শুধু সেই ক্ষেত্রে কাজ করবে যেখানে proxy
-    domain reachable কিন্তু নির্দিষ্ট bot-API রুটে সমস্যা হচ্ছে।"""
-    import httpx as _hx
-    payload = {"url": new_url, "drop_pending_updates": False, "max_connections": 40}
-    try:
-        async with _hx.AsyncClient(timeout=15) as _c:
-            r = await _c.post(f"{CF_TG_API_URL}/bot{BOT_TOKEN}/setWebhook", json=payload)
-        if r.status_code == 200 and r.json().get("ok"):
-            return True
-    except Exception as e:
-        log_error(f"[Failover] setWebhook via CF proxy failed: {e}")
-    return False
 
 # ============================================================
 # SECTION 23: WEBHOOK SETUP
@@ -5093,7 +4962,7 @@ def setup_webhook_route(fastapi_app):
 
     @fastapi_app.post('/webhook/{token}')
     async def webhook_direct(token: str, request: Request):
-        # Render fallback mode-এর জন্য — Telegram সরাসরি এই URL কল করে
+        # Telegram সরাসরি এই URL কল করে
         # (token path-এ থাকে, কোনো custom header না), তাই request body
         # পাওয়ার সাথে সাথেই token path-parameter দিয়ে যাচাই হয়।
         if token != BOT_TOKEN:
@@ -5104,40 +4973,6 @@ def setup_webhook_route(fastapi_app):
             asyncio.run_coroutine_threadsafe(application.process_update(update), _bot_loop)
         return PlainTextResponse('OK')
 
-    @fastapi_app.post('/internal/failover-setwebhook')
-    async def internal_failover_setwebhook(request: Request):
-        """v4.1: HF Space CF proxy পুরো unreachable হলে (DNS/domain down),
-        HF নিজে Telegram-কে setWebhook বলতে পারে না (CF-ই একমাত্র outbound
-        path)। তাই HF এই endpoint দিয়ে Render instance-কে অনুরোধ করে —
-        Render সরাসরি api.telegram.org reach করতে পারে (HF Space-এর মতো
-        block করা না), তাই সে নিজের webhook URL নিজেই Telegram-এ set করে
-        দেয়। শুধু Render mode-এ চলে, এবং token header দিয়ে protected।"""
-        token = request.headers.get('X-Bot-Token', '')
-        if token != BOT_TOKEN:
-            return PlainTextResponse('Unauthorized', status_code=401)
-        if not (IS_RENDER and RENDER_URL and application):
-            return PlainTextResponse('Not in Render mode', status_code=400)
-        try:
-            render_webhook = f"{RENDER_URL}/webhook/{BOT_TOKEN}"
-            for attempt in range(3):
-                try:
-                    await application.bot.set_webhook(
-                        max_connections=40, url=render_webhook,
-                        allowed_updates=["message", "callback_query", "poll_answer", "poll"],
-                        drop_pending_updates=False
-                    )
-                    break
-                except Exception as e:
-                    wait_s = getattr(e, "retry_after", None) or (2 ** attempt)
-                    if attempt == 2:
-                        raise
-                    log_error(f"[Failover] set_webhook attempt {attempt+1} failed ({e}), retrying in {wait_s}s...")
-                    await asyncio.sleep(wait_s)
-            log(f"🟡 [Failover] Render self set webhook (requested by HF): {render_webhook}")
-            return PlainTextResponse('OK')
-        except Exception as e:
-            log_error(f"[Failover] internal_failover_setwebhook error: {e}")
-            return PlainTextResponse(f'Failed: {e}', status_code=500)
 
 # ============================================================
 # SECTION 24: MAIN ENTRY POINT
@@ -5163,26 +4998,8 @@ async def main() -> None:
     await setup_bot()
     await application.initialize()
     await application.start()
-    if IS_RENDER and RENDER_URL:
-        # Render-এ webhook সরাসরি এই অ্যাপের নিজস্ব URL-এ সেট হয় (proxy লাগে
-        # না) — ফলব্যাক রুট setup_webhook_route()-এ /webhook/{token} হিসেবে
-        # যোগ করা আছে, ঠিক CF Worker যেভাবে কল করত একই path pattern মেনে,
-        # যাতে আলাদা কোনো নতুন handler না লাগে।
-        #
-        # 🩹 INCIDENT (2026-07-26): Telegram-এর webhook URL কোনোভাবে
-        # token ছাড়া (".../webhook") হয়ে গিয়েছিল, কিন্তু route চায়
-        # ".../webhook/{token}" — ফলে Telegram প্রতিটা update পাঠালে bot
-        # 401 Unauthorized দিচ্ছিল আর user কোনো response পাচ্ছিল না
-        # (bot নিজে চলছিল, কিন্তু Telegram-ই ভুল জায়গায় পাঠাচ্ছিল)।
-        # Manual fix: getWebhookInfo দিয়ে verify করে সরাসরি setWebhook
-        # কল করে সঠিক token-সহ URL বসানো হয়েছিল।
-        # Permanent fix: .github/workflows/watchdog-q4f4.yml এ প্রতি
-        # ১০ মিনিটে webhook URL exact-match চেক + mismatch হলে
-        # auto re-set + owner-কে Telegram alert — দেখো ওই ফাইলের
-        # "Webhook self-heal" ধাপ।
-        webhook_url = f"{RENDER_URL}/webhook/{BOT_TOKEN}"
-    else:
-        webhook_url = f"{CF_WORKER_URL}/webhook/{BOT_TOKEN}"
+    # Webhook always points at this single Render service.
+    webhook_url = f"{RENDER_URL}/webhook/{BOT_TOKEN}"
     try:
         current_wh = await application.bot.get_webhook_info()
         if current_wh.url == webhook_url:
@@ -5221,15 +5038,8 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log("🛑 Bot stopped by user")
     except Exception as e:
+        # No fallback server: exit nonzero so Render restarts the process.
         log_error(f"Fatal error: {e}")
         import traceback
         traceback.print_exc()
-        log("⚠️ Bot crashed, starting fallback server to keep Space alive...")
-        try:
-            import uvicorn
-            from exam_server import app as fastapi_app
-            config = uvicorn.Config(fastapi_app, host="0.0.0.0", port=7860, log_level="warning")
-            server = uvicorn.Server(config)
-            asyncio.run(server.serve())
-        except Exception as e2:
-            log_error(f"Fallback server also failed: {e2}")
+        raise SystemExit(1)

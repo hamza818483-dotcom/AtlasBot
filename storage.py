@@ -16,8 +16,8 @@ never hard-fails on a full database.
 
 HOW IT TALKS TO D1
 ==================
-HF Space cannot bind to D1 directly. It talks to D1 THROUGH your existing
-Cloudflare Worker (atlas-mcq-worker) which already has the D1 binding.
+The Render service cannot bind to D1 directly. It talks to D1 THROUGH
+the Cloudflare Worker (atlas-bot-proxy) which has the D1 binding.
 This module sends SQL to the worker over HTTPS:
 
     POST {CF_D1_URL}/d1/query   {"sql": "...", "params": [...]}
@@ -26,7 +26,7 @@ This module sends SQL to the worker over HTTPS:
 You must add a small /d1/query route to the worker (see WORKER_SNIPPET at the
 bottom of this file) that runs:  env.DB.prepare(sql).bind(...params).all()
 
-CONFIG (env / HF secrets)
+CONFIG (env vars)
 =========================
   CF_D1_URL          e.g. https://atlas-mcq-worker.hamza818483.workers.dev
   CF_D1_TOKEN        a shared secret; worker checks header X-D1-Token

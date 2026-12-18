@@ -23,7 +23,7 @@ COPY . .
 
 RUN mkdir -p data logs data/pdfs
 
-# HF Spaces runs as non-root user 1000
+# Run as non-root user 1000
 RUN useradd -m -u 1000 atlasuser 2>/dev/null || true \
     && chown -R 1000:1000 /app
 
