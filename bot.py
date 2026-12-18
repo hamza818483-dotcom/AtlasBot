@@ -64,7 +64,7 @@ AI_OFF_MSG = "⏸️ MCQ তৈরি এখন সাময়িকভাব�
 
 # Muse queue system: image + type button -> queue row -> Muse makes MCQs.
 QUEUE_GROUP_ID = -1005837164302  # "Request Update" group
-QUEUE_TOPIC_ID = None  # "Muse-01" topic/thread id — set when known
+QUEUE_TOPIC_ID = None  # "User Requests" topic/thread id — set when user gives topic link/id
 
 SUPABASE_URL = "https://wbdyjpjbczfunyhhmtry.supabase.co"
 SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndiZHlqcGpiY3pmdW55aGhtdHJ5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA2OTI5ODAsImV4cCI6MjA5NjI2ODk4MH0.0WR1sgVsl_1XWZfSd0Pwoe6Uxp-2GMTksfseMn5aWjg"
