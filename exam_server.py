@@ -62,6 +62,8 @@ except:
 # ============================================================
 supabase: Client = None
 supabase_backup: Client = None
+exam_store: Dict[str, Dict] = {}
+_EXAM_STORE_MAX = 100  # v-RAM-fix: each entry holds a full mcqs list (can be large) — cap hard
 
 def get_supabase() -> Client:
     global supabase
