@@ -1418,9 +1418,10 @@ async def _prompt_text(prompt_type: str) -> str:
 # ============================================================
 
 QUEUE_GROUP_ID = os.getenv("QUEUE_GROUP_ID", "-1005837164302").strip()
-QUEUE_TOPIC_ID = 27  # "User Requests" topic, Request Update group (verified live 2026-12-18)
+QUEUE_TOPIC_ID = os.getenv("QUEUE_TOPIC_ID", "27").strip()  # "User Requests" topic, Request Update group
 _mcq_inflight = 0
 _queue_counter = 0
+_pending_queue = []  # {queue_no,type,requester,status,ts}
 QUEUE_TYPE_LABELS = {
     'prompt_1': 'Medical Standard',
     'prompt_2': 'সত্য-মিথ্যার প্রশ্ন',
@@ -1440,6 +1441,9 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
     try:
         if not BOT_TOKEN or not QUEUE_GROUP_ID:
             return
+        _pending_queue.append({'queue_no': queue_no, 'type': prompt_type,
+                               'requester': requester or {}, 'status': 'pending',
+                               'ts': int(time.time())})
         r = requester or {}
         caption = (
             f"📥 Queue #{queue_no}\n"
@@ -1449,7 +1453,7 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
             f"Inflight: {position}"
         )
         data = {"chat_id": QUEUE_GROUP_ID, "caption": caption}
-        if QUEUE_TOPIC_ID:
+        if QUEUE_TOPIC_ID.isdigit():
             data["message_thread_id"] = int(QUEUE_TOPIC_ID)
         async with httpx.AsyncClient(timeout=30) as client:
             if image_bytes:
@@ -5182,6 +5186,23 @@ def setup_webhook_route(fastapi_app):
             update = Update.de_json(data, application.bot)
             asyncio.run_coroutine_threadsafe(application.process_update(update), _bot_loop)
         return PlainTextResponse('OK')
+
+    @fastapi_app.get('/queue')
+    async def queue_list():
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'queue': _pending_queue})
+
+    @fastapi_app.post('/queue/{queue_no}/status')
+    async def queue_status(queue_no: int, request: Request):
+        from fastapi.responses import JSONResponse
+        data = await request.json()
+        for item in _pending_queue:
+            if item['queue_no'] == queue_no:
+                item['status'] = data.get('status', item['status'])
+                if data.get('agent'):
+                    item['agent'] = data['agent']
+                return JSONResponse({'ok': True, 'item': item})
+        return JSONResponse({'ok': False}, status_code=404)
 
     @fastapi_app.post('/webhook/{token}')
     async def webhook_direct(token: str, request: Request):
