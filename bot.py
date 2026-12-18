@@ -1420,9 +1420,18 @@ async def _prompt_text(prompt_type: str) -> str:
 QUEUE_GROUP_ID = os.getenv("QUEUE_GROUP_ID", "-1005837164302").strip()
 QUEUE_TOPIC_ID = os.getenv("QUEUE_TOPIC_ID", "").strip()
 _mcq_inflight = 0
+_queue_counter = 0
+QUEUE_TYPE_LABELS = {
+    'prompt_1': 'Medical Standard',
+    'prompt_2': 'সত্য-মিথ্যার প্রশ্ন',
+    'prompt_3': 'কঠিন প্রশ্ন',
+    'prompt_mixed': 'Mixed',
+    'qbm_extract': 'শুধুমাত্র পেইজের MCQ',
+}
 
 
-async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, text: str = None) -> None:
+async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, text: str = None,
+                                   queue_no: int = 0, requester: dict = None) -> None:
     """Mirror an MCQ request to the User Requests topic. Never blocks
     or fails the user's own generation."""
     global _mcq_inflight
@@ -1431,11 +1440,13 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
     try:
         if not BOT_TOKEN or not QUEUE_GROUP_ID:
             return
+        r = requester or {}
         caption = (
-            f"📥 MCQ Request\n"
-            f"Prompt: {prompt_type}\n"
-            f"Queue position: {position}"
-            + ("\n⚠️ Overflow (4th+) — manual handle lagbe" if position > 3 else "")
+            f"📥 Queue #{queue_no}\n"
+            f"Type: {QUEUE_TYPE_LABELS.get(prompt_type, prompt_type)}\n"
+            f"Student: {r.get('name', 'unknown')} (id {r.get('user_id', '?')})\n"
+            f"Chat ID: {r.get('chat_id', '?')}\n"
+            f"Inflight: {position}"
         )
         data = {"chat_id": QUEUE_GROUP_ID, "caption": caption}
         if QUEUE_TOPIC_ID.isdigit():
@@ -1460,8 +1471,11 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
         _mcq_inflight = max(0, _mcq_inflight - 1)
 
 
-async def generate_mcq_from_image(image_bytes: bytes, prompt_type: str = 'prompt_1') -> Tuple[List[Dict], Optional[str]]:
-    asyncio.create_task(forward_request_to_group(prompt_type, image_bytes=image_bytes))
+async def generate_mcq_from_image(image_bytes: bytes, prompt_type: str = 'prompt_1', requester: dict = None) -> Tuple[List[Dict], Optional[str]]:
+    global _queue_counter
+    _queue_counter += 1
+    queue_no = _queue_counter
+    asyncio.create_task(forward_request_to_group(prompt_type, image_bytes=image_bytes, queue_no=queue_no, requester=requester))
     try:
         src_hash = hashlib.md5(image_bytes).hexdigest() + f"_{prompt_type}"
         cached = await _db(find_cached_mcq, src_hash, prompt_type)
@@ -1470,7 +1484,7 @@ async def generate_mcq_from_image(image_bytes: bytes, prompt_type: str = 'prompt
     except Exception as e:
         log_error(f"cache lookup error: {e}")
     if not GEMINI_API_KEY:
-        return [], AI_OFF_MSG
+        return [], f"⏳ Queue #{queue_no} — আপনার request queue-te ache. MCQ তৈরি হলে এখানেই quiz poll পাঠিয়ে দেওয়া হবে।"
     prompt = await _prompt_text(prompt_type)
     raw, error = await _call_gemini([
         {"text": prompt},
@@ -1487,8 +1501,11 @@ async def generate_mcq_from_image(image_bytes: bytes, prompt_type: str = 'prompt
     return mcqs, None
 
 
-async def generate_mcq_from_text(text: str, prompt_type: str = 'prompt_1', maximize: bool = False) -> Tuple[List[Dict], Optional[str]]:
-    asyncio.create_task(forward_request_to_group(prompt_type, text=text))
+async def generate_mcq_from_text(text: str, prompt_type: str = 'prompt_1', maximize: bool = False, requester: dict = None) -> Tuple[List[Dict], Optional[str]]:
+    global _queue_counter
+    _queue_counter += 1
+    queue_no = _queue_counter
+    asyncio.create_task(forward_request_to_group(prompt_type, text=text, queue_no=queue_no, requester=requester))
     try:
         cache_suffix = f"_{prompt_type}_{'max' if maximize else 'sel'}"
         src_hash = hashlib.md5(text.encode('utf-8')).hexdigest() + cache_suffix
@@ -1498,7 +1515,7 @@ async def generate_mcq_from_text(text: str, prompt_type: str = 'prompt_1', maxim
     except Exception as e:
         log_error(f"cache lookup error: {e}")
     if not GEMINI_API_KEY:
-        return [], AI_OFF_MSG
+        return [], f"⏳ Queue #{queue_no} — আপনার request queue-te ache. MCQ তৈরি হলে এখানেই quiz poll পাঠিয়ে দেওয়া হবে।"
     prompt = await _prompt_text(prompt_type)
     if maximize:
         prompt += "\n-সোর্সের সব তথ্য থেকে যত বেশি সম্ভব MCQ বানাও।"
@@ -2972,7 +2989,7 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
     prog_task = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
     _gen_start = time.time()
     try:
-        mcqs, error = await generate_mcq_from_image(image_bytes, prompt_type)
+        mcqs, error = await generate_mcq_from_image(image_bytes, prompt_type, requester={'name': user.full_name, 'user_id': user_id, 'chat_id': query.message.chat_id})
         gen_elapsed = time.time() - _gen_start
         prog_task.cancel()
         if error:
@@ -3091,7 +3108,7 @@ async def handle_qbm_extract(query, quiz_id: str, user) -> None:
         await wait_msg.edit_text("❌ ইমেজ ডাউনলোড করতে সমস্যা হয়েছে।")
         return
 
-    mcqs, error = await generate_mcq_from_image(image_bytes, 'qbm_extract')
+    mcqs, error = await generate_mcq_from_image(image_bytes, 'qbm_extract', requester={'name': user.full_name, 'user_id': user.id, 'chat_id': query.message.chat_id})
     prog_task.cancel()
     if error or not mcqs:
         await wait_msg.edit_text(error or AI_OFF_MSG)
