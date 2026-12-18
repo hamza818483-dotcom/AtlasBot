@@ -506,7 +506,7 @@ def _claim_one_queue_row():
             return None
         row = r.data[0]
         u = (client.table('atlasbot_queue')
-             .update({'status': 'working',
+             .update({'status': 'working', 'last_heartbeat_at': None,
                       'claimed_at': datetime.now(timezone.utc).isoformat()})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
@@ -542,8 +542,104 @@ async def queue_claim_download(request: Request):
         print(f"claim-download image fetch failed q{row['id']}: {e}")
     keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
             'file_id', 'file_unique_id', 'prompt_type', 'message_id',
-            'created_at', 'claimed_at')
+            'created_at', 'claimed_at', 'retry_count')
     return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64}
+
+# Stuck-wake recovery (heartbeat-based): the wake agent's first action is
+# a heartbeat (atlasbot_queue.py heartbeat). No heartbeat within 15s of
+# claim = launch hang -> re-queue immediately. Heartbeat present = agent
+# is writing MCQs (cannot heartbeat mid-generation, normal write ~40-65s)
+# -> stuck only after 90s from heartbeat. Re-queue retry_count+1, max 3,
+# then fail with the old-style error caption. Hook calls recover at most
+# every 15s; endpoint throttles to one DB check / 15s.
+_RECOVER_LAST = 0.0
+_RECOVER_GROUP_ID = -1005837164302
+_RECOVER_TOPIC_ID = 27
+
+def _recover_stuck_rows():
+    client = get_supabase()
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(seconds=15)).isoformat()
+    r = (client.table('atlasbot_queue').select('*')
+         .eq('status', 'working').lt('claimed_at', cutoff)
+         .order('id').limit(10).execute())
+    requeued, failed = [], []
+    for row in (r.data or []):
+        hb = row.get('last_heartbeat_at')
+        if hb:
+            hb_dt = datetime.fromisoformat(str(hb).replace('Z', '+00:00'))
+            if (now - hb_dt).total_seconds() < 90:
+                continue  # agent alive and writing; not stuck yet
+        retries = int(row.get('retry_count') or 0)
+        if retries >= 3:
+            u = (client.table('atlasbot_queue')
+                 .update({'status': 'failed',
+                          'done_at': datetime.now(timezone.utc).isoformat(),
+                          'error': 'MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।'})
+                 .eq('id', row['id']).eq('status', 'working')
+                 .eq('claimed_at', row['claimed_at']).execute())
+            if u.data:
+                failed.append(row)
+        else:
+            u = (client.table('atlasbot_queue')
+                 .update({'status': 'pending', 'claimed_at': None,
+                          'last_heartbeat_at': None,
+                          'retry_count': retries + 1})
+                 .eq('id', row['id']).eq('status', 'working')
+                 .eq('claimed_at', row['claimed_at']).execute())
+            if u.data:
+                requeued.append(u.data[0])
+    return requeued, failed
+
+async def _recover_notify(requeued, failed):
+    async with httpx.AsyncClient(timeout=30) as client:
+        for row in requeued:
+            await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": _RECOVER_GROUP_ID,
+                      "message_thread_id": _RECOVER_TOPIC_ID,
+                      "text": f"♻️ Queue #{row['id']} stuck ছিল — re-queue করা হয়েছে "
+                              f"(retry {row.get('retry_count')}/3), নতুন agent নেবে।"})
+        for row in failed:
+            if row.get('message_id'):
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                    json={"chat_id": int(row['chat_id']),
+                          "message_id": int(row['message_id']),
+                          "caption": "❌ MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।",
+                          "reply_markup": {"inline_keyboard": [[
+                              {"text": "🔄 Send Again",
+                               "callback_data": f"genmcq_{row['prompt_type']}"}]]}})
+            await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": _RECOVER_GROUP_ID,
+                      "message_thread_id": _RECOVER_TOPIC_ID,
+                      "text": f"❌ Queue #{row['id']} failed — 3 retry-র পরও হয়নি, "
+                              f"student-কে old-style error দেওয়া হয়েছে।"})
+
+@app.post("/api/queue/recover")
+async def queue_recover(request: Request):
+    """Re-queue stuck rows (no heartbeat 15s / heartbeat stale 90s). Key-protected, throttled 15s."""
+    import hashlib, queue_state, time as _time
+    global _RECOVER_LAST
+    key = request.headers.get("x-queue-key", "")
+    if hashlib.sha256(key.encode()).hexdigest() != _QUEUE_CLAIM_KEY_SHA256:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    now = _time.monotonic()
+    if now - _RECOVER_LAST < 15:
+        return {"skipped": True, "requeued": [], "failed": []}
+    _RECOVER_LAST = now
+    requeued, failed = await _db(_recover_stuck_rows)
+    for row in requeued:
+        queue_state.note_enqueued(row['id'])
+    if requeued or failed:
+        try:
+            await _recover_notify(requeued, failed)
+        except Exception as e:
+            print(f"recover notify failed: {e}")
+    return {"skipped": False,
+            "requeued": [r['id'] for r in requeued],
+            "failed": [r['id'] for r in failed]}
 
 @app.get("/exam/{cache_id}", response_class=HTMLResponse)
 async def serve_exam(cache_id: str, uid: int = 0, name: str = "", challenger: int = 0):
