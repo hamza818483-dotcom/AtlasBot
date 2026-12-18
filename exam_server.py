@@ -546,8 +546,9 @@ async def queue_claim_download(request: Request):
     return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64}
 
 # Stuck-wake recovery (heartbeat-based): the wake agent's first action is
-# a heartbeat (atlasbot_queue.py heartbeat). No heartbeat within 15s of
-# claim = launch hang -> re-queue immediately. Heartbeat present = agent
+# a heartbeat (atlasbot_queue.py heartbeat). No heartbeat within 45s of
+# claim = launch hang (15s proven too short 2026-12-18: 3 retries
+# exhausted, no agent heartbeat arrived in 15s) -> re-queue immediately. Heartbeat present = agent
 # is writing MCQs (cannot heartbeat mid-generation, normal write ~40-65s)
 # -> stuck only after 90s from heartbeat. Re-queue retry_count+1, max 3,
 # then fail with the old-style error caption. Hook calls recover at most
@@ -559,7 +560,7 @@ _RECOVER_TOPIC_ID = 27
 def _recover_stuck_rows():
     client = get_supabase()
     now = datetime.now(timezone.utc)
-    cutoff = (now - timedelta(seconds=15)).isoformat()
+    cutoff = (now - timedelta(seconds=45)).isoformat()
     r = (client.table('atlasbot_queue').select('*')
          .eq('status', 'working').lt('claimed_at', cutoff)
          .order('id').limit(10).execute())
@@ -619,7 +620,7 @@ async def _recover_notify(requeued, failed):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (no heartbeat 15s / heartbeat stale 90s). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (no heartbeat 45s / heartbeat stale 90s). Key-protected, throttled 15s."""
     import hashlib, queue_state, time as _time
     global _RECOVER_LAST
     key = request.headers.get("x-queue-key", "")
