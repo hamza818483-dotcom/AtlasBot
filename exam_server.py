@@ -558,22 +558,29 @@ async def queue_claim_download(request: Request):
     if not row:
         return {"row": None}
     queue_state.note_left_pending(row['id'])
+    # Speed: image prefetched on receive (queue_state) -> instant, no
+    # Telegram getFile+download round-trips on the claim path.
+    prefetched = queue_state.get_prefetch_image(row.get('file_unique_id'))
     image_b64 = None
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            gf = await client.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
-                json={"file_id": row['file_id']})
-            file_path = gf.json()["result"]["file_path"]
-            img = await client.get(
-                f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
-            image_b64 = base64.b64encode(_claim_shrink(img.content)).decode()
-    except Exception as e:
-        print(f"claim-download image fetch failed q{row['id']}: {e}")
+    if prefetched:
+        image_b64 = base64.b64encode(prefetched).decode()
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                gf = await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+                    json={"file_id": row['file_id']})
+                file_path = gf.json()["result"]["file_path"]
+                img = await client.get(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
+                image_b64 = base64.b64encode(_claim_shrink(img.content)).decode()
+        except Exception as e:
+            print(f"claim-download image fetch failed q{row['id']}: {e}")
     keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
             'file_id', 'file_unique_id', 'prompt_type', 'message_id',
             'created_at', 'claimed_at', 'retry_count')
-    return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64}
+    return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64,
+            "prefetched": bool(prefetched)}
 
 # Stuck-wake recovery (claim-time based, 2026-12-18 speed): heartbeat is
 # marked server-side at claim, agent spends no tool call on it. Normal

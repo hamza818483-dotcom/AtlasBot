@@ -88,3 +88,72 @@ def abort_resync() -> None:
         _resync_in_flight = False
         # Back off a minute on failure instead of retrying every poll.
         _last_resync = time.monotonic() - RESYNC_INTERVAL + 60
+
+
+# ── Image prefetch (2026-12-18 speed): on image RECEIVE (before the type
+# button click) the bot already downloaded the bytes for the type-selection
+# photo. Keep them + a pre-warmed MCQ-cache lookup keyed by file_unique_id
+# so the click path and claim-download skip Telegram download + cache DB
+# query. Same process serves bot + exam_server, so this dict is shared.
+# Bounded: max 8 entries, 30 min TTL, image bytes capped per entry.
+_PREFETCH_MAX = 8
+_PREFETCH_TTL = 1800
+_PREFETCH_MAX_BYTES = 2_500_000
+_prefetch = {}  # unique_id -> {ts, image: bytes|None, cache: dict|None}
+
+
+def _prefetch_prune(now: float) -> None:
+    for uid in [u for u, e in _prefetch.items()
+                if now - e['ts'] > _PREFETCH_TTL]:
+        del _prefetch[uid]
+    while len(_prefetch) > _PREFETCH_MAX:
+        del _prefetch[min(_prefetch, key=lambda u: _prefetch[u]['ts'])]
+
+
+def note_prefetch_image(unique_id, image_bytes) -> None:
+    if not unique_id or not image_bytes:
+        return
+    if len(image_bytes) > _PREFETCH_MAX_BYTES:
+        return
+    now = time.monotonic()
+    with _lock:
+        entry = _prefetch.get(unique_id) or {'cache': None}
+        entry.update(ts=now, image=bytes(image_bytes))
+        _prefetch[unique_id] = entry
+        _prefetch_prune(now)
+
+
+def note_prefetch_cache(unique_id, cache_by_type) -> None:
+    """cache_by_type: {prompt_type: mcqs} pre-warmed lookup ({} = miss)."""
+    if not unique_id or cache_by_type is None:
+        return
+    now = time.monotonic()
+    with _lock:
+        entry = _prefetch.get(unique_id) or {'image': None}
+        entry.update(ts=now, cache=dict(cache_by_type))
+        _prefetch[unique_id] = entry
+        _prefetch_prune(now)
+
+
+def get_prefetch_image(unique_id):
+    if not unique_id:
+        return None
+    with _lock:
+        entry = _prefetch.get(unique_id)
+        if not entry or time.monotonic() - entry['ts'] > _PREFETCH_TTL:
+            return None
+        return entry.get('image')
+
+
+def get_prefetch_cache(unique_id):
+    """(warmed, cache_by_type): warmed=False means no pre-warm happened,
+    caller must do the DB lookup itself."""
+    if not unique_id:
+        return False, {}
+    with _lock:
+        entry = _prefetch.get(unique_id)
+        if not entry or entry.get('cache') is None:
+            return False, {}
+        if time.monotonic() - entry['ts'] > _PREFETCH_TTL:
+            return False, {}
+        return True, dict(entry['cache'])

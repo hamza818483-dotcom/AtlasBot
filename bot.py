@@ -2494,6 +2494,18 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         context.user_data['pending_image'] = None  # RAM guard: bytes not held; re-fetched by file_id on demand
         context.user_data['pending_image_file_id'] = file_id
         context.user_data['pending_image_unique_id'] = file_unique_id
+        # Speed prefetch (2026-12-18): bytes already downloaded for the
+        # type-selection photo — stash them (bounded, queue_state) and
+        # pre-warm the MCQ-cache lookup in background, so the button
+        # click + claim-download skip download/cache DB query entirely.
+        try:
+            queue_state.note_prefetch_image(
+                file_unique_id,
+                _ingest_shrink(image_bytes) if len(image_bytes) > 1_500_000
+                else image_bytes)
+            asyncio.create_task(_prewarm_mcq_cache(file_unique_id))
+        except Exception:
+            pass
         try:
             await instant_msg.delete()
         except Exception:
@@ -2766,17 +2778,11 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
                         file_unique_id: str = None) -> Tuple[Optional[int], int, bool]:
     """Insert queue row. Returns (queue_id, position, is_duplicate).
     Duplicate = same user+file+type pending/working within last 2 minutes."""
+    # Speed: insert-first (partial unique index on active user+file+type
+    # is the duplicate guard) — normal path is ONE DB round-trip instead
+    # of dup-check + insert + ahead-count. Position was log-only (student
+    # never sees queue wording), so it is no longer queried.
     client = get_supabase()
-    since = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
-    dup = (client.table('atlasbot_queue').select('id')
-           .eq('user_id', user_id).eq('file_id', file_id).eq('prompt_type', prompt_type)
-           .in_('status', ['pending', 'working']).gte('created_at', since)
-           .order('id', desc=True).limit(1).execute())
-    if dup.data:
-        qid = dup.data[0]['id']
-        ahead = (client.table('atlasbot_queue').select('id', count='exact')
-                 .in_('status', ['pending', 'working']).lt('id', qid).execute())
-        return qid, (ahead.count or 0) + 1, True
     try:
         ins = client.table('atlasbot_queue').insert({
             'user_id': user_id, 'chat_id': chat_id, 'username': username,
@@ -2785,26 +2791,23 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
             'file_unique_id': file_unique_id,
         }).execute()
     except Exception:
-        # Partial unique index: active duplicate (double-tap race) -> existing row.
+        # Partial unique index: active duplicate (double-tap) -> existing row.
         dup = (client.table('atlasbot_queue').select('id')
                .eq('user_id', user_id).eq('file_id', file_id).eq('prompt_type', prompt_type)
                .in_('status', ['pending', 'working'])
                .order('id', desc=True).limit(1).execute())
         if dup.data:
-            qid = dup.data[0]['id']
-            ahead = (client.table('atlasbot_queue').select('id', count='exact')
-                     .in_('status', ['pending', 'working']).lt('id', qid).execute())
-            return qid, (ahead.count or 0) + 1, True
+            return dup.data[0]['id'], 1, True
         raise
     qid = ins.data[0]['id']
     queue_state.note_enqueued(qid)
-    ahead = (client.table('atlasbot_queue').select('id', count='exact')
-             .in_('status', ['pending', 'working']).lt('id', qid).execute())
-    return qid, (ahead.count or 0) + 1, False
+    return qid, 1, False
 
 
-async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id: str) -> None:
-    type_label = await _db(get_prompt_display_name, prompt_type)
+async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id: str,
+                              type_label: str = None) -> None:
+    if not type_label:
+        type_label = await _db(get_prompt_display_name, prompt_type)
     who = user.first_name or 'Student'
     if user.username:
         who += f" (@{user.username})"
@@ -2884,6 +2887,33 @@ def _mcq_cache_lookup(file_unique_id: str, prompt_type: str):
     return None
 
 
+def _mcq_cache_lookup_all(file_unique_id: str) -> dict:
+    """All cached types for a page in ONE query (pre-warm on image receive)."""
+    out = {}
+    if not file_unique_id:
+        return out
+    try:
+        r = (get_supabase().table('atlasbot_mcq_cache')
+             .select('prompt_type,mcqs')
+             .eq('file_unique_id', file_unique_id).execute())
+        for row in (r.data or []):
+            mcqs = row['mcqs']
+            out[row['prompt_type']] = (json.loads(mcqs)
+                                       if isinstance(mcqs, str) else mcqs)
+    except Exception as e:
+        log_error(f"mcq cache pre-warm failed: {e}")
+    return out
+
+
+async def _prewarm_mcq_cache(file_unique_id: str) -> None:
+    """Background on image receive: click path then needs no cache query."""
+    try:
+        cache = await _db(_mcq_cache_lookup_all, file_unique_id)
+        queue_state.note_prefetch_cache(file_unique_id, cache)
+    except Exception:
+        pass
+
+
 async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
                                file_id, cached_mcqs, started) -> bool:
     """Cache hit: instant old-style delivery by the bot itself (no queue)."""
@@ -2942,10 +2972,18 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
             pass
         await query.message.reply_text("⏳ সেশন শেষ হয়ে গেছে (expired)।\n📸 অনুগ্রহ করে ছবিটি আবার পাঠান।")
         return
-    type_label = await _db(get_prompt_display_name, prompt_type)
     started = time.time()
     unique_id = context.user_data.get('pending_image_unique_id', '')
-    cached = await _db(_mcq_cache_lookup, unique_id, prompt_type)
+    # Speed: pre-warmed cache (image receive) = no DB query on click;
+    # otherwise type label + cache lookup run in parallel, not serial.
+    warmed, pre_cache = queue_state.get_prefetch_cache(unique_id)
+    if warmed:
+        type_label = await _db(get_prompt_display_name, prompt_type)
+        cached = pre_cache.get(prompt_type)
+    else:
+        type_label, cached = await asyncio.gather(
+            _db(get_prompt_display_name, prompt_type),
+            _db(_mcq_cache_lookup, unique_id, prompt_type))
     if cached and await _deliver_cached_mcqs(
             query, context, user, prompt_type, type_label, file_id,
             cached, started):
@@ -2962,11 +3000,18 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
         except Exception:
             pass
         return
-    if not is_dup:
-        await _db(increment_usage, user.id)
-        await _notify_queue_group(context, qid, prompt_type, user, file_id)
     log(f"📥 Queue #{qid} enqueued ({prompt_type}) user={user.id} pos={position} dup={is_dup}")
+    # Progress caption first (student-visible), usage+group notify in
+    # parallel background — neither blocks pickup (hook polls memory).
     asyncio.create_task(_queue_progress_task(query.message, qid, type_label))
+    if not is_dup:
+        async def _post_enqueue():
+            await asyncio.gather(
+                _db(increment_usage, user.id),
+                _notify_queue_group(context, qid, prompt_type, user,
+                                    file_id, type_label),
+                return_exceptions=True)
+        asyncio.create_task(_post_enqueue())
 
 
 # ── v4.0: Creative (জ্ঞানমূলক/অনুধাবনমূলক) from fresh image ──
