@@ -529,36 +529,51 @@ def _queue_agent(key: str):
 def _queue_key_ok(key: str) -> bool:
     return _queue_agent(key) is not None
 
-def _claim_one_queue_row():
-    """Atomically claim the oldest pending row. Speed (2026-12-18): one
-    RPC round-trip (atlasbot_claim_one: UPDATE ... WHERE id=(oldest
-    pending FOR UPDATE SKIP LOCKED) RETURNING *) instead of select+update.
-    Falls back to the old two-trip path if the RPC ever fails."""
-    client = get_supabase()
+def _rr_assigned(row, agent, now=None):
+    """Round-robin serial assignment (2026-12-18, user request): odd queue
+    ids -> Muse-01, even ids -> Muse-02, so neither agent can take every
+    request just by polling faster. Fallback: a pending row older than 12s
+    may be claimed by either agent (assigned agent down/slow = no fail,
+    student never waits for the rotation)."""
     try:
-        r = client.rpc('atlasbot_claim_one').execute()
-        if r.data:
-            return r.data[0]
-        return None
-    except Exception as e:
-        print(f"claim rpc failed, falling back: {e}")
-    for _ in range(5):
-        r = (client.table('atlasbot_queue').select('*')
-             .eq('status', 'pending').order('id').limit(1).execute())
-        if not r.data:
-            return None
-        row = r.data[0]
+        assigned = "Muse-01" if int(row.get('id') or 0) % 2 == 1 else "Muse-02"
+    except Exception:
+        assigned = agent
+    if assigned == agent:
+        return True
+    try:
+        created = datetime.fromisoformat(
+            str(row.get('created_at')).replace('Z', '+00:00'))
+        age = ((now or datetime.now(timezone.utc)) - created).total_seconds()
+        return age > 12
+    except Exception:
+        return False
+
+
+def _claim_one_queue_row(agent="Muse-01"):
+    """Atomically claim the oldest pending row assigned to this agent
+    (round-robin by queue id, 12s fallback to either agent).
+    Returns (row, reserved): reserved=True means pending rows exist but
+    belong to the other agent's turn and are not yet fallback-eligible."""
+    client = get_supabase()
+    r = (client.table('atlasbot_queue').select('*')
+         .eq('status', 'pending').order('id').limit(8).execute())
+    if not r.data:
+        return None, False
+    reserved = False
+    for row in r.data:
+        if not _rr_assigned(row, agent):
+            reserved = True
+            continue
         now_iso = datetime.now(timezone.utc).isoformat()
-        # Heartbeat marked server-side at claim (2026-12-18 speed): the wake
-        # agent no longer spends a tool round-trip on a heartbeat call;
-        # recovery measures stuck time from claimed_at instead.
         u = (client.table('atlasbot_queue')
              .update({'status': 'working', 'last_heartbeat_at': now_iso,
                       'claimed_at': now_iso})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
-            return u.data[0]
-    return None
+            return u.data[0], False
+    return None, reserved
+
 
 def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) -> bytes:
     """Speed: cap oversized document images before the agent reads them
@@ -637,37 +652,47 @@ async def queue_claim_download(request: Request):
     # Long-poll (2026-12-19, like LMS AI queue): wait_ms>0 blocks on the
     # in-memory pending event until a click enqueues (wakes <100ms) or
     # the wait expires. Zero DB queries while waiting, zero tokens.
+    # Reserved (other agent's round-robin turn) rows: keep waiting until
+    # a new row arrives or the 12s fallback makes them claimable.
     wait_ms = max(0, min(25000, int((body or {}).get("wait_ms", 0) or 0)))
     deadline = time.monotonic() + wait_ms / 1000.0
-    while queue_state.pending_count() == 0:
-        if queue_state.needs_resync() and queue_state.begin_resync():
-            # Same begin/finish resync as pending: one DB check, then
-            # memory is trusted again for RESYNC_INTERVAL.
-            try:
-                ids = await _db(_queue_pending_ids)
-                queue_state.finish_resync(ids)
-            except Exception:
-                queue_state.abort_resync()
-        if queue_state.pending_count() > 0:
+    rows = []
+    while True:
+        gen = queue_state.enqueue_gen()
+        while queue_state.pending_count() == 0:
+            if queue_state.needs_resync() and queue_state.begin_resync():
+                try:
+                    ids = await _db(_queue_pending_ids)
+                    queue_state.finish_resync(ids)
+                except Exception:
+                    queue_state.abort_resync()
+            if queue_state.pending_count() > 0:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"row": None, "rows": []}
+            await asyncio.to_thread(queue_state.wait_pending, remaining)
+        reserved = False
+        for _ in range(max_claim):
+            if rows and queue_state.pending_count() == 0:
+                break
+            row, reserved = await _db(_claim_one_queue_row, agent)
+            if not row:
+                if not rows and not reserved:
+                    # Memory said pending, DB says none: resync next poll.
+                    queue_state.force_resync_next()
+                break
+            queue_state.note_left_pending(row['id'])
+            rows.append(row)
+        if rows:
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"row": None, "rows": []}
-        await asyncio.to_thread(queue_state.wait_pending, remaining)
-    rows = []
-    for _ in range(max_claim):
-        if rows and queue_state.pending_count() == 0:
-            break
-        row = await _db(_claim_one_queue_row)
-        if not row:
-            if not rows:
-                # Memory said pending, DB says none: resync next poll.
-                queue_state.force_resync_next()
-            break
-        queue_state.note_left_pending(row['id'])
-        rows.append(row)
-    if not rows:
-        return {"row": None, "rows": []}
+        # Reserved-only or lost race: brief wait (new enqueue wakes the
+        # event instantly; 12s fallback covered by the cap), then retry.
+        await asyncio.to_thread(
+            queue_state.wait_gen_change, gen, min(remaining, 3.0))
     for row in rows:
         _who = row.get('first_name') or 'Student'
         if row.get('username'):

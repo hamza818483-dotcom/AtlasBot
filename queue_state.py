@@ -32,6 +32,23 @@ def _sync_event_locked() -> None:
         _pending_event.clear()
 
 
+# Enqueue generation: lets a long-poll waiting on reserved (other
+# agent's turn) rows wake instantly when a NEW row enqueues, instead
+# of busy-looping DB claim retries.
+_gen = 0
+_gen_cond = threading.Condition()
+
+
+def enqueue_gen() -> int:
+    with _gen_cond:
+        return _gen
+
+
+def wait_gen_change(gen: int, timeout: float) -> bool:
+    with _gen_cond:
+        return _gen_cond.wait_for(lambda: _gen != gen, max(0.0, timeout))
+
+
 def wait_pending(timeout: float) -> bool:
     """Block until a pending row exists or timeout; True if pending."""
     if pending_count() > 0:
@@ -53,6 +70,10 @@ def note_enqueued(qid: int) -> None:
         _sync_event_locked()
         if _resync_in_flight:
             _added_during_resync.add(int(qid))
+    global _gen
+    with _gen_cond:
+        _gen += 1
+        _gen_cond.notify_all()
 
 
 def note_left_pending(qid: int) -> None:
