@@ -2841,8 +2841,8 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
         await message.edit_caption(caption=t)
     prog = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
     try:
-        for _ in range(180):  # max ~30 min
-            await asyncio.sleep(10)
+        for i in range(180):  # max ~30 min
+            await asyncio.sleep(3 if i == 0 else 10)
             status = await _db(_queue_status, qid)
             if status != 'pending':
                 # Claimed/done/failed: drop from in-memory pending count so
