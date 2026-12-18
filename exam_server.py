@@ -931,11 +931,18 @@ async def queue_finish(request: Request):
                     json={"chat_id": int(row['chat_id']),
                           "message_id": int(row['message_id']),
                           "caption": caption, "reply_markup": keyboard})
-                await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
-                    json={"chat_id": int(row['chat_id']),
-                          "message_id": int(row['message_id']),
-                          "disable_notification": True})
+            # Pin in background so delivery response never waits on it.
+            async def _pin():
+                try:
+                    async with httpx.AsyncClient(timeout=15) as c2:
+                        await c2.post(
+                            f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
+                            json={"chat_id": int(row['chat_id']),
+                                  "message_id": int(row['message_id']),
+                                  "disable_notification": True})
+                except Exception:
+                    pass
+            asyncio.create_task(_pin())
         except Exception as e:
             print(f"queue finish caption q{qid}: {e}")
     asyncio.create_task(_queue_group_notify(
