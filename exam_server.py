@@ -1,15 +1,5 @@
 """
-ATLAS MCQ BOT - Exam Server (FastAPI)
-Version: 3.0
-
-CHANGES FROM v2.4:
-  ✅ NEW: জ্ঞানমূলক / অনুধাবনমূলক সৃজনশীল PDF generator (A4, 2-layout, color + shadow box, header)
-       Routes: GET /api/creative-pdf/{cache_id}?ctype=knowledge|comprehension
-  ✅ NEW: AI-generated creative questions from source image (Gemini, source-only strict)
-  ✅ FIX: Premium PDF now justifies content to fill the full A4 page (auto font/gap scaling)
-  ✅ FIX: Solve PDF full-page friendly
-  ✅ Insufficient-data explanation for creative questions
-  ✅ ALL existing v2.4 features preserved 100%
+ATLAS MCQ BOT - Exam Server (generation service removed).
 """
 
 # ============================================================
@@ -30,8 +20,6 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from supabase import create_client, Client
 import httpx
-from google import genai
-from google.genai import types
 from PIL import Image
 
 # ============================================================
@@ -39,16 +27,10 @@ from PIL import Image
 # ============================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-GENAI_API_KEY = os.getenv("GEMINI_KEY", "")
 CF_WORKER_URL = os.getenv("CF_WORKER_URL", "https://atlas-bot-proxy.hamza818483.workers.dev").rstrip("/")
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", os.getenv("RENDER_URL", "https://atlasbot-q4f4.onrender.com")).rstrip("/")
 BASE_URL = os.getenv("PUBLIC_BASE_URL", os.getenv("BASE_URL", "https://atlasbot-q4f4.onrender.com")).rstrip("/")
-
-# Fallback providers for Creative (জ্ঞানমূলক/অনুধাবনমূলক) generation when Gemini is exhausted
-GROQ_KEYS = [k.strip() for k in os.getenv("GROQ_KEY", "").split(",") if k.strip()]
-GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3-vl-32b-instruct")
-OPENROUTER_KEYS = [k.strip() for k in os.getenv("OPENROUTER_KEY", "").split(",") if k.strip()]
-OPENROUTER_QWEN_MODEL = os.getenv("OPENROUTER_QWEN_MODEL", "google/gemma-4-31b-it:free")
+AI_OFF_MSG = "⏸️ MCQ তৈরি এখন সাময়িকভাবে বন্ধ আছে। নতুন সিস্টেম চালু হলে আবার চেষ্টা করুন।"
 
 SUPABASE_URL = "https://wbdyjpjbczfunyhhmtry.supabase.co"
 SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndiZHlqcGpiY3pmdW55aGhtdHJ5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA2OTI5ODAsImV4cCI6MjA5NjI2ODk4MH0.0WR1sgVsl_1XWZfSd0Pwoe6Uxp-2GMTksfseMn5aWjg"
@@ -114,143 +96,6 @@ def _mirror_insert(table: str, row: Dict) -> None:
             bk.table(table).insert(row).execute()
     except Exception as e:
         print(f"Backup mirror({table}) skipped: {e}")
-
-# ============================================================
-# SECTION 4: GEMINI SETUP
-# ============================================================
-import gemini_pool as _gpool
-_exam_genai_client: Optional[genai.Client] = None   # legacy handle (kept for None-checks)
-GEMINI_KEYS = list(_gpool.KEYS)
-
-def setup_gemini():
-    global _exam_genai_client
-    if GEMINI_KEYS:
-        _exam_genai_client = _gpool.client(GEMINI_KEYS[0])
-        print(f"✅ Gemini pool ready (Exam Server): {len(GEMINI_KEYS)} keys / {len(_gpool.ACCOUNTS)} accounts")
-    else:
-        print("⚠️ No Gemini keys set! (Exam Server)")
-
-def _rotate_exam_key():
-    """Legacy no-op: rotation is per-call inside gemini_pool."""
-    return None
-
-def _gemini_generate(contents, config, model="gemini-3.6-flash"):
-    """One Gemini call through the account-wise pool with automatic failover
-    to the next healthy key. Blocking (call from a worker thread)."""
-    # 1) QuizBot's shared pool via /api/gemini-proxy (keys live only in QuizBot)
-    if _gpool.proxy_available():
-        try:
-            import io as _io, httpx as _hx
-            _img = None
-            _text = ""
-            for _c in contents:
-                if isinstance(_c, str):
-                    _text += _c
-                else:
-                    _img = _c
-            _bytes = None
-            if _img is not None:
-                _buf = _io.BytesIO()
-                _img.convert("RGB").save(_buf, format="JPEG", quality=85)
-                _bytes = _buf.getvalue()
-            _body = _gpool.build_proxy_body(_text, _bytes,
-                                            max_tokens=getattr(config, "max_output_tokens", None) or 8192,
-                                            temperature=getattr(config, "temperature", None) or 0.7)
-            _r = _hx.post(f"{_gpool.QUIZBOT_URL}/api/gemini-proxy", json=_body, timeout=75.0)
-            if _r.status_code == 200 and (_r.json().get("answer") or "").strip():
-                _gpool.proxy_mark_ok()
-                class _R:  # minimal resp shape (.text)
-                    pass
-                _o = _R(); _o.text = _r.json()["answer"]
-                return _o
-            _gpool.proxy_mark_fail(hard=_r.status_code in (403, 404))
-            print(f"[gemini:quizbot-pool] HTTP {_r.status_code}: {_r.text[:100]}")
-        except Exception as _e:
-            _gpool.proxy_mark_fail()
-            print(f"[gemini:quizbot-pool] {type(_e).__name__}: {str(_e)[:100]}")
-    tried = set()
-    last = None
-    if not GEMINI_KEYS:
-        raise RuntimeError("no gemini key available")
-    for _ in range(max(1, len(GEMINI_KEYS))):
-        key = _gpool.pick(exclude=tried)
-        if key is None:
-            break
-        tried.add(key)
-        try:
-            resp = _gpool.client(key).models.generate_content(model=model, contents=contents, config=config)
-            _gpool.mark_ok(key)
-            return resp
-        except Exception as e:
-            last = e
-            kind = _gpool.classify_error(e)
-            if kind == "dead":
-                _gpool.mark_exhausted(key)
-            else:
-                _gpool.mark_cooldown(key, 60 if kind == "cool" else 15)
-            print(f"[gemini:{_gpool.label(key)}|{_gpool.account(key)}] {kind}: {str(e)[:120]}")
-        finally:
-            _gpool.release(key)
-    if last:
-        raise last
-    raise RuntimeError("no gemini key available")
-
-def _parse_new_exam_json(response_text: str) -> List[Dict]:
-    """Clean + parse + validate MCQ JSON from Gemini for New Exam."""
-    txt = (response_text or "").strip()
-    for tag in ['```json', '```']:
-        if txt.startswith(tag):
-            txt = txt[len(tag):]
-    if txt.endswith('```'):
-        txt = txt[:-3]
-    txt = txt.strip()
-    try:
-        mcqs = json.loads(txt)
-    except Exception:
-        return []
-    valid = []
-    for mcq in mcqs if isinstance(mcqs, list) else []:
-        if all(k in mcq for k in ['question', 'options', 'answer']):
-            if len(mcq['options']) >= 4:
-                mcq['options'] = mcq['options'][:4]
-            if isinstance(mcq['answer'], str):
-                mcq['answer'] = {'A': 0, 'B': 1, 'C': 2, 'D': 3}.get(mcq['answer'].upper(), 0)
-            if isinstance(mcq['answer'], int) and 0 <= mcq['answer'] <= 3:
-                valid.append(mcq)
-    return valid
-
-def _gen_new_exam_mcqs(img: "Image.Image", min_count: int = 10) -> List[Dict]:
-    """Generate New Exam MCQs via the account-wise Gemini pool (auto key
-    failover) + one stronger retry if too few. Returns [] only if all fail."""
-    if not GEMINI_KEYS and not _gpool.PROXY_ENABLED:
-        return []
-    best: List[Dict] = []
-    try:
-        resp = _gemini_generate(
-            [PROMPT_NEW_EXAM, img],
-            types.GenerateContentConfig(
-                temperature=0.7, top_p=0.95, top_k=40, max_output_tokens=8192,
-                thinking_config=types.ThinkingConfig(thinking_budget=0)))
-        best = _parse_new_exam_json(resp.text if resp else "")
-        if len(best) >= min_count:
-            return best
-        resp2 = _gemini_generate(
-            [PROMPT_NEW_EXAM + "\n\n\u26a0\ufe0f \u0995\u09ae\u09aa\u0995\u09cd\u09b7\u09c7 \u09e7\u09e6\u099f\u09bf MCQ \u09a6\u09be\u0993\u0964 \u09b6\u09c1\u09a7\u09c1 JSON array \u09a6\u09be\u0993\u0964", img],
-            types.GenerateContentConfig(
-                temperature=0.8, top_p=0.95, top_k=40, max_output_tokens=8192,
-                thinking_config=types.ThinkingConfig(thinking_budget=0)))
-        mcqs2 = _parse_new_exam_json(resp2.text if resp2 else "")
-        if len(mcqs2) > len(best):
-            best = mcqs2
-    except Exception as e:
-        print(f"New exam gen failed: {e}")
-    return best
-
-# ============================================================
-# SECTION 5: IN-MEMORY EXAM STORE + REHYDRATE
-# ============================================================
-exam_store: Dict[str, Dict] = {}
-_EXAM_STORE_MAX = 100  # v-RAM-fix: each entry holds a full mcqs list (can be large) — cap hard
 
 def store_exam(quiz_id: str, mcqs: List[Dict], topic: str = "", page: int = 1,
                tag: str = "", image_file_id: str = "", is_new_gen: bool = False,
@@ -737,88 +582,8 @@ async def api_bookmark_del(request: Request):
 
 @app.post("/api/new-exam")
 async def api_new_exam(request: Request):
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad_json"}, status_code=400)
-    cache_id = body.get("cache_id", "")
-    user_id = int(body.get("user_id", 0) or 0)
-    allowed, used, limit, is_perm = check_new_exam_limit(user_id)
-    if not allowed:
-        return JSONResponse({
-            "ok": False, "error": "limit_reached",
-            "message": f"❌ আজকের New Exam লিমিট শেষ ({used}/{limit})। আগামীকাল আবার চেষ্টা করুন।"
-        })
-    src = (await _db(_get_exam, cache_id))
-    if not src:
-        return JSONResponse({"ok": False, "error": "not_found", "message": "Exam পাওয়া যায়নি।"})
-    src_id = src.get("src_cache_id", cache_id)
-    src_entry = (await _db(_get_exam, src_id)) or src
-    regen_count = src_entry.get("regen_count", 0)
-    if regen_count >= 3:
-        return JSONResponse({
-            "ok": False, "error": "page_limit_reached",
-            "message": "❌ এই Page-এর জন্য New Exam সর্বোচ্চ ৩ বার নেওয়া হয়েছে।"
-        })
-    file_id = src.get("image_file_id", "")
-    if not file_id:
-        return JSONResponse({"ok": False, "error": "no_image", "message": "এই এক্সামে কোনো source image নেই।"})
-    img_bytes = await _tg_file_bytes(file_id)
-    if not img_bytes:
-        return JSONResponse({"ok": False, "error": "image_fail", "message": "ছবি লোড করা যায়নি।"})
-    if _exam_genai_client is None:
-        setup_gemini()
-    if _exam_genai_client is None and not _gpool.PROXY_ENABLED:
-        return JSONResponse({"ok": False, "error": "no_key", "message": "Gemini API key সেট নেই।"})
-    try:
-        def _gen_sync():
-            _im = Image.open(BytesIO(img_bytes))
-            try:
-                _im.draft("RGB", (1600, 1600))
-            except Exception:
-                pass
-            if max(_im.size) > 1600:
-                _im.thumbnail((1600, 1600))
-            return _gen_new_exam_mcqs(_im, min_count=10)
-        async with _EXAM_GEN_SEM:
-            valid_mcqs = await asyncio.wait_for(_db(_gen_sync), timeout=120)
-        if len(valid_mcqs) < 5:
-            return JSONResponse({"ok": False, "error": "empty", "message": "যথেষ্ট প্রশ্ন পাওয়া যায়নি। একটু পরে আবার চেষ্টা করুন।"})
-        new_mcqs = valid_mcqs[:NEW_PRACTICE_COUNT]
-    except Exception as e:
-        print(f"Gemini generation error: {e}")
-        traceback.print_exc()
-        return JSONResponse({"ok": False, "error": "gen_fail", "message": "প্রশ্ন তৈরি ব্যর্থ হয়েছে। একটু পরে আবার চেষ্টা করুন।"})
-    new_id = uuid.uuid4().hex[:16]
-    try:
-        row = {
-            'quiz_id': new_id, 'user_id': user_id,
-            'mcqs': json.dumps(new_mcqs, ensure_ascii=False),
-            'source_type': 'web_exam',
-            'prompt_type': src.get('prompt_type', 'prompt_1'),
-            'image_file_id': file_id,
-            'chat_id': src.get('chat_id'),
-            'message_id': src.get('message_id'),
-            'created_at': datetime.now(BD_TZ).isoformat()
-        }
-        def _save_row():
-            get_supabase().table('mcqs').insert(row).execute()
-            _mirror_insert('mcqs', row)
-        await _db(_save_row)
-    except Exception as e:
-        print(f"Save new exam error: {e}")
-    store_exam(
-        quiz_id=new_id, mcqs=new_mcqs,
-        topic=src.get("topic", ""), page=src.get("page", 1),
-        tag=src.get("tag", ""), image_file_id=file_id,
-        is_new_gen=True, src_cache_id=src.get("src_cache_id", cache_id),
-        chat_id=src.get("chat_id"), message_id=src.get("message_id"),
-        prompt_type=src.get("prompt_type", "prompt_1")
-    )
-    if src_id in exam_store:
-        exam_store[src_id]["regen_count"] = regen_count + 1
-    increment_new_exam_count(user_id)
-    return {"ok": True, "new_cache_id": new_id, "count": len(new_mcqs)}
+    return JSONResponse({"ok": False, "error": "generation_off", "message": AI_OFF_MSG})
+
 
 @app.get("/api/leaderboard/{cache_id}")
 async def api_leaderboard(cache_id: str):
@@ -1079,195 +844,10 @@ async def api_bookmark_pdf(request: Request):
 # GET /api/creative-pdf/{cache_id}?ctype=knowledge|comprehension
 # Returns raw PDF, or JSON {ok:false, reason:"..."} when data insufficient
 # ============================================================
-def _b64_data_url(image_bytes: bytes) -> str:
-    mime = "image/jpeg"
-    if image_bytes[:8].startswith(b"\x89PNG"):
-        mime = "image/png"
-    elif image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
-        mime = "image/webp"
-    return f"data:{mime};base64,{base64.b64encode(image_bytes).decode('ascii')}"
-
-async def _call_creative_chain(prompt: str, img_bytes: bytes, chains: list) -> Optional[dict]:
-    """Try each (base_url, keys, model, extra_headers) chain, all keys per chain.
-    Returns parsed JSON dict or None."""
-    content = [
-        {"type": "text", "text": prompt},
-        {"type": "image_url", "image_url": {"url": _b64_data_url(img_bytes)}},
-    ]
-    for base_url, keys, model, extra_headers in chains:
-        for k in keys:
-            try:
-                headers = {"Authorization": f"Bearer {k}", "Content-Type": "application/json"}
-                headers.update(extra_headers)
-                payload = {
-                    "model": model,
-                    "messages": [{"role": "user", "content": content}],
-                    "temperature": 0.6, "max_tokens": 8192,
-                }
-                async with httpx.AsyncClient(timeout=120) as client:
-                    r = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
-                    if r.status_code != 200:
-                        continue
-                    txt = r.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-                    for tag in ('```json', '```'):
-                        if txt.startswith(tag):
-                            txt = txt[len(tag):]
-                    if txt.endswith('```'):
-                        txt = txt[:-3]
-                    return json.loads(txt.strip())
-            except Exception as e:
-                print(f"[creative-fallback] {base_url} error: {e}")
-                continue
-    return None
-
-async def _generate_creative_items(img_bytes: bytes, ctype: str) -> Dict:
-    """Returns {'ok':True,'items':[...]} or {'ok':False,'reason':str}.
-    Order: Groq (all keys) -> Gemini (all keys) -> OpenRouter (all keys)."""
-    prompt = PROMPT_KNOWLEDGE if ctype == "knowledge" else PROMPT_COMPREHENSION
-    fallback_prompt = PROMPT_KNOWLEDGE_FALLBACK if ctype == "knowledge" else PROMPT_COMPREHENSION_FALLBACK
-    last_reason = "তথ্য অপর্যাপ্ত।"
-
-    def _parse_items(obj):
-        items = obj.get("items", []) if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
-        return [it for it in items if it.get("question") and it.get("answer")]
-
-    # 1) Groq (all keys)
-    for p in (prompt, fallback_prompt):
-        try:
-            obj = await _call_creative_chain(p, img_bytes, [
-                ("https://api.groq.com/openai/v1", GROQ_KEYS, GROQ_MODEL, {}),
-            ])
-            if obj is None:
-                continue
-            if isinstance(obj, dict) and obj.get("error"):
-                last_reason = str(obj.get("error"))[:300]
-                continue
-            clean = _parse_items(obj)
-            if len(clean) >= 2:
-                print(f"[creative-pdf] Groq succeeded with {len(clean)} items")
-                return {"ok": True, "items": clean}
-            if len(clean) >= 1:
-                last_reason = "শুধুমাত্র সীমিত প্রশ্ন পাওয়া গেছে।"
-        except Exception as e:
-            print(f"[creative-pdf] Groq error: {e}")
-            continue
-
-    # 2) Gemini (all keys, round-robin)
-    print("[creative-pdf] Groq failed, trying Gemini...")
-    if _exam_genai_client is None:
-        setup_gemini()
-    if _exam_genai_client is not None or _gpool.PROXY_ENABLED:
-        def _call(p: str):
-            img = Image.open(BytesIO(img_bytes))
-            resp = _gemini_generate(
-                [p, img],
-                types.GenerateContentConfig(
-                    temperature=0.6, top_p=0.95, top_k=40,
-                    max_output_tokens=8192,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ))
-            txt = (resp.text or "").strip()
-            for tag in ['```json', '```']:
-                if txt.startswith(tag):
-                    txt = txt[len(tag):]
-            if txt.endswith('```'):
-                txt = txt[:-3]
-            return json.loads(txt.strip())
-
-        gemini_tries = max(1, len(GEMINI_KEYS))
-        for p in (prompt, fallback_prompt):
-            for attempt in range(gemini_tries):
-                try:
-                    obj = await asyncio.wait_for(asyncio.to_thread(_call, p), timeout=25)
-                    if isinstance(obj, dict) and obj.get("error"):
-                        last_reason = str(obj.get("error"))[:300]
-                        break
-                    clean = _parse_items(obj)
-                    if len(clean) >= 2:
-                        print(f"[creative-pdf] Gemini succeeded with {len(clean)} items")
-                        return {"ok": True, "items": clean}
-                    if len(clean) >= 1:
-                        last_reason = "শুধুমাত্র সীমিত প্রশ্ন পাওয়া গেছে।"
-                    break
-                except json.JSONDecodeError:
-                    last_reason = "AI সঠিক ফরম্যাটে উত্তর দেয়নি।"
-                    break
-                except Exception as e:
-                    print(f"[creative-pdf] Gemini error: {e}")
-                    last_reason = f"প্রশ্ন তৈরিতে সমস্যা: {str(e)[:80]}"
-                    if attempt < gemini_tries - 1:
-                        _rotate_exam_key()
-                        continue
-                    break
-
-    # 3) OpenRouter (all keys) — final fallback
-    print("[creative-pdf] Gemini failed, trying OpenRouter...")
-    for p in (prompt, fallback_prompt):
-        try:
-            obj = await _call_creative_chain(p, img_bytes, [
-                ("https://openrouter.ai/api/v1", OPENROUTER_KEYS, OPENROUTER_QWEN_MODEL,
-                 {"HTTP-Referer": PUBLIC_BASE_URL, "X-Title": "ATLAS MCQ Bot"}),
-            ])
-            if obj is None:
-                continue
-            if isinstance(obj, dict) and obj.get("error"):
-                last_reason = str(obj.get("error"))[:300]
-                continue
-            clean = _parse_items(obj)
-            if len(clean) >= 2:
-                print(f"[creative-pdf] OpenRouter succeeded with {len(clean)} items")
-                return {"ok": True, "items": clean}
-            if len(clean) >= 1:
-                last_reason = "শুধুমাত্র সীমিত প্রশ্ন পাওয়া গেছে।"
-        except Exception as e:
-            print(f"[creative-pdf] OpenRouter error: {e}")
-            continue
-
-    return {"ok": False, "reason": last_reason}
-
 @app.get("/api/creative-pdf/{cache_id}")
 async def api_creative_pdf(cache_id: str, ctype: str = "knowledge"):
-    try:
-        if ctype not in ("knowledge", "comprehension"):
-            ctype = "knowledge"
-        data = (await _db(_get_exam, cache_id))
-        if not data:
-            print(f"[creative-pdf] exam not found: {cache_id}")
-            return JSONResponse({"ok": False, "reason": "Source পাওয়া যায়নি।"}, status_code=404)
-        file_id = data.get("image_file_id", "")
-        if not file_id:
-            print(f"[creative-pdf] no image_file_id for {cache_id}")
-            return JSONResponse({"ok": False, "reason": "এই সেটে কোনো source image নেই (শুধু Image থেকে সৃজনশীল প্রশ্ন বানানো যায়)।"})
-        img_bytes = await _tg_file_bytes(file_id)
-        if not img_bytes:
-            print(f"[creative-pdf] _tg_file_bytes failed for file_id={file_id}")
-            return JSONResponse({"ok": False, "reason": "ছবি লোড করা যায়নি।"})
-        print(f"[creative-pdf] img_bytes OK ({len(img_bytes)} bytes), generating items, ctype={ctype}")
-        res = await _generate_creative_items(img_bytes, ctype)
-        if not res.get("ok"):
-            print(f"[creative-pdf] _generate_creative_items failed: {res.get('reason')}")
-            return JSONResponse({"ok": False, "reason": res.get("reason", "তথ্য অপর্যাপ্ত।")})
-        print(f"[creative-pdf] got {len(res['items'])} items, building PDF html...")
-        header = "জ্ঞানমূলক প্রশ্ন [ATLAS]" if ctype == "knowledge" else "অনুধাবনমূলক প্রশ্ন [ATLAS]"
-        html = generate_creative_pdf_html(res["items"], header, ctype)
-        try:
-            pdf_bytes = await _render_pdf(html)
-        except Exception as e:
-            print(f"[creative-pdf] PDF render error: {e}")
-            traceback.print_exc()
-            await notify_owner(f"/api/creative-pdf ({ctype}) failed for cache_id={cache_id}: {e}")
-            return JSONResponse({"ok": False, "reason": ("PDF সুবিধা সাময়িকভাবে বন্ধ আছে।" if isinstance(e, PdfRenderDisabled) else f"PDF তৈরি ব্যর্থ হয়েছে: {str(e)[:120]}")}, status_code=500)
-        fname = ("ATLAS_Gyanmulok_" if ctype == "knowledge" else "ATLAS_Onudhabonmulok_") + cache_id[:8] + ".pdf"
-        print(f"[creative-pdf] success, pdf size={len(pdf_bytes)}")
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{fname}"'}
-        )
-    except Exception as e:
-        print(f"[creative-pdf] UNHANDLED EXCEPTION: {type(e).__name__}: {e}")
-        traceback.print_exc()
-        return JSONResponse({"ok": False, "reason": f"অপ্রত্যাশিত সমস্যা: {str(e)[:120]}"}, status_code=500)
+    return JSONResponse({"ok": False, "error": "generation_off", "reason": AI_OFF_MSG})
+
 
 # ============================================================
 # SECTION 11.5: PDF RENDERER (Playwright / Chromium)
@@ -2645,10 +2225,9 @@ async def startup():
     print("=" * 60)
     print("🌐 ATLAS Exam Server v3.0 Starting...")
     print("=" * 60)
-    setup_gemini()
     get_supabase_backup()
     _ensure_supabase_bookmarks_table()
-    print("✅ Exam Server Ready! (Creative PDF + Full-page Premium PDF)")
+    print("✅ Exam Server Ready!")
     print("=" * 60)
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ replicas: 1
 
 # 📚 Atlas MCQ Bot
 
-AI-powered MCQ generator using Gemini 2.5 Flash
+Telegram MCQ practice bot
 
 ## Features
 - Generate MCQs from Image & Text
@@ -35,7 +35,7 @@ is blocked from inside the HF container).
 
 A Render deployment can serve as a backup if HF Space or the CF proxy goes
 down. To deploy on Render, set these environment variables (in addition to
-the usual `BOT_TOKEN`, `SUPABASE_*`, `GEMINI_KEY`, etc.):
+the usual `BOT_TOKEN`, `SUPABASE_*`, etc.):
 - `RUNNING_ON=Render`
 - `RENDER_URL=https://<your-app>.onrender.com`
 

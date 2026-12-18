@@ -46,7 +46,7 @@ export default {
     // ============================================
     // -0.7. RENDER-ONLY ROUTES — forward to live Render bot.
     // These need the running Python process (in-memory exam_store,
-    // Gemini regeneration, Playwright PDF render) — CF can't do them.
+    // Playwright PDF render) — CF can't do them.
     // /api/new-exam        -> regenerate fresh MCQs from source image
     // /api/solve-pdf*      -> render solved-PDF via Playwright
     // /api/back-to-source  -> jump back to original Telegram message
