@@ -682,6 +682,29 @@ async def queue_claim_download(request: Request):
             break
         queue_state.note_left_pending(row['id'])
         rows.append(row)
+    # Adaptive collect window (2026-12-19 parallel speed): wake turns
+    # serialize in the main surface, so clicks a few seconds apart each
+    # waited a full agent turn (measured work 24/48/82/114s for 4
+    # staggered students). If several images were uploaded in the last
+    # minute a click burst is likely — hold up to 2.5s collecting more
+    # pending rows into this claim so one wake spawns parallel
+    # subagents. Lone student (1 recent upload): no hold, no delay.
+    if rows and len(rows) < max_claim \
+            and queue_state.recent_upload_count() >= 2:
+        collect_deadline = time.monotonic() + 2.5
+        while len(rows) < max_claim:
+            if queue_state.pending_count() == 0:
+                left = collect_deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.to_thread(queue_state.wait_pending, left)
+                if queue_state.pending_count() == 0:
+                    break
+            row, _res = await _db(_claim_one_queue_row, agent)
+            if not row:
+                break
+            queue_state.note_left_pending(row['id'])
+            rows.append(row)
     if not rows:
         return {"row": None, "rows": []}
     for row in rows:

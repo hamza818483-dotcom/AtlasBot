@@ -344,3 +344,32 @@ def note_fp_index_cache(index) -> None:
     global _fp_index_cache
     with _lock:
         _fp_index_cache = (time.monotonic(), list(index or []))
+
+
+# ── Recent image uploads (2026-12-19 parallel speed): wake turns in the
+# main surface serialize, so staggered clicks each waiting for their own
+# wake turn inflate work time (measured q30-33: 24/48/82/114s). When
+# several students uploaded images in the last minute, a burst of clicks
+# is likely: claim-download then holds a short collect window after the
+# first row so near-simultaneous clicks land in ONE wake, which spawns
+# parallel subagents. A lone student never pays the window.
+_RECENT_UPLOAD_WINDOW = 60
+_recent_uploads = {}  # unique_id -> monotonic ts
+
+
+def note_recent_upload(unique_id) -> None:
+    if not unique_id:
+        return
+    now = time.monotonic()
+    with _lock:
+        _recent_uploads[str(unique_id)] = now
+        for k in [k for k, ts in _recent_uploads.items()
+                  if now - ts > _RECENT_UPLOAD_WINDOW]:
+            del _recent_uploads[k]
+
+
+def recent_upload_count() -> int:
+    now = time.monotonic()
+    with _lock:
+        return sum(1 for ts in _recent_uploads.values()
+                   if now - ts <= _RECENT_UPLOAD_WINDOW)

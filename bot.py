@@ -2513,6 +2513,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                                if len(image_bytes) > 1_500_000
                                else image_bytes)
             queue_state.note_prefetch_image(file_unique_id, _prefetch_bytes)
+            queue_state.note_recent_upload(file_unique_id)
             asyncio.create_task(
                 _prewarm_mcq_cache(file_unique_id, _prefetch_bytes))
         except Exception:
