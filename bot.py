@@ -2524,6 +2524,10 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         log_error(f"Image handler error: {e}")
         await safe_user_reply(update.message)
 
+async def cmd_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(AI_OFF_MSG)
+
+
 async def cmd_mcq(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data['awaiting_mcq_text'] = True
     await update.message.reply_text(
@@ -4261,7 +4265,7 @@ async def _local_health_ok() -> bool:
     and should not spam the owner with false 'service down' alerts."""
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.get("http://127.0.0.1:7860/health")
+            r = await client.get(f"http://127.0.0.1:{int(os.getenv('PORT', '7860'))}/health")
             return r.status_code == 200
     except Exception:
         return False
@@ -5024,9 +5028,10 @@ async def main() -> None:
         log_error(f"Webhook set failed (will retry on first update): {e}")
     from exam_server import app as fastapi_app
     setup_webhook_route(fastapi_app)
-    log("🌐 Starting exam+webhook server on port 7860...")
+    _port = int(os.getenv("PORT", "7860"))
+    log(f"🌐 Starting exam+webhook server on port {_port}...")
     import uvicorn
-    config = uvicorn.Config(fastapi_app, host="0.0.0.0", port=7860, log_level="warning")
+    config = uvicorn.Config(fastapi_app, host="0.0.0.0", port=_port, log_level="warning")
     server = uvicorn.Server(config)
     log("✅ Bot is running in webhook mode!")
     log("=" * 60)
