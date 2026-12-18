@@ -543,6 +543,17 @@ def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) ->
     except Exception:
         return image_bytes
 
+async def _queue_group_notify(text: str):
+    """One group update per queue stage, Muse-01 identity (User Requests topic)."""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": -1005837164302, "message_thread_id": 27,
+                      "text": text})
+    except Exception as e:
+        print(f"queue group notify failed: {e}")
+
 @app.post("/api/queue/claim-download")
 async def queue_claim_download(request: Request):
     """Hook fast path: claim ONE row + return its image (base64) so the
@@ -558,6 +569,14 @@ async def queue_claim_download(request: Request):
     if not row:
         return {"row": None}
     queue_state.note_left_pending(row['id'])
+    _who = row.get('first_name') or 'Student'
+    if row.get('username'):
+        _who += f" (@{row['username']})"
+    _retry = int(row.get('retry_count') or 0)
+    asyncio.create_task(_queue_group_notify(
+        f"🤖 Muse-01 Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
+        f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
+        f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
     # Speed: image prefetched on receive (queue_state) -> instant, no
     # Telegram getFile+download round-trips on the claim path.
     prefetched = queue_state.get_prefetch_image(row.get('file_unique_id'))
@@ -632,7 +651,7 @@ async def _recover_notify(requeued, failed):
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                 json={"chat_id": _RECOVER_GROUP_ID,
                       "message_thread_id": _RECOVER_TOPIC_ID,
-                      "text": f"♻️ Queue #{row['id']} stuck ছিল — re-queue করা হয়েছে "
+                      "text": f"♻️ Muse-01 Queue #{row['id']} stuck ছিল — re-queue করা হয়েছে "
                               f"(retry {row.get('retry_count')}/3), নতুন agent নেবে।"})
         for row in failed:
             if row.get('message_id'):
@@ -648,7 +667,7 @@ async def _recover_notify(requeued, failed):
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                 json={"chat_id": _RECOVER_GROUP_ID,
                       "message_thread_id": _RECOVER_TOPIC_ID,
-                      "text": f"❌ Queue #{row['id']} failed — 3 retry-র পরও হয়নি, "
+                      "text": f"❌ Muse-01 Queue #{row['id']} failed — 3 retry-র পরও হয়নি, "
                               f"student-কে old-style error দেওয়া হয়েছে।"})
 
 @app.post("/api/queue/recover")
