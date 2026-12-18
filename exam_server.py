@@ -500,15 +500,33 @@ async def queue_pending(resync: int = 0):
 # Until then, fallback hash below matches the rotated key in Muse's local
 # 600-perm file (~/.config/atlasbot/queue_key); the key value is never in repo.
 _QUEUE_CLAIM_KEY_SHA256 = "fa5f76da6a05bf46d1a72a1513b905283ade066b2161d4861cf9460a3e69e30f"
+# Muse-02 alternate-claim key (2026-12-18): separate key so Muse-01's key
+# is never shared. QUEUE_KEY_2 env var on Render overrides the fallback hash.
+_QUEUE_CLAIM_KEY2_SHA256 = "0d1100ccd3da26423566768a24224a5501731cd16f5dea96c487edfe84fc0f0e"
+
+
+def _queue_agent(key: str):
+    """Which agent this x-queue-key belongs to: 'Muse-01', 'Muse-02' or None.
+    Alternate claiming is safe because claim is an atomic DB update guarded
+    by status='pending' — whoever claims first owns the row."""
+    import hashlib, hmac
+    key = key or ""
+    env_key = os.getenv("QUEUE_KEY", "").strip()
+    if env_key and hmac.compare_digest(key, env_key):
+        return "Muse-01"
+    env_key2 = os.getenv("QUEUE_KEY_2", "").strip()
+    if env_key2 and hmac.compare_digest(key, env_key2):
+        return "Muse-02"
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    if not env_key and hmac.compare_digest(digest, _QUEUE_CLAIM_KEY_SHA256):
+        return "Muse-01"
+    if not env_key2 and hmac.compare_digest(digest, _QUEUE_CLAIM_KEY2_SHA256):
+        return "Muse-02"
+    return None
 
 
 def _queue_key_ok(key: str) -> bool:
-    import hashlib, hmac
-    env_key = os.getenv("QUEUE_KEY", "").strip()
-    if env_key:
-        return hmac.compare_digest(key or "", env_key)
-    return hmac.compare_digest(
-        hashlib.sha256((key or "").encode()).hexdigest(), _QUEUE_CLAIM_KEY_SHA256)
+    return _queue_agent(key) is not None
 
 def _claim_one_queue_row():
     """Atomically claim the oldest pending row (update guarded by status)."""
@@ -571,9 +589,9 @@ async def queue_claim_download(request: Request):
     """Hook fast path: claim ONE row + return its image (base64) so the
     Muse agent starts with the image already on disk. Key-protected;
     memory check first so empty polls never touch the DB."""
-    import hashlib, queue_state
-    key = request.headers.get("x-queue-key", "")
-    if not _queue_key_ok(key):
+    import queue_state
+    agent = _queue_agent(request.headers.get("x-queue-key", ""))
+    if not agent:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if queue_state.pending_count() == 0 and not queue_state.needs_resync():
         return {"row": None}
@@ -586,7 +604,7 @@ async def queue_claim_download(request: Request):
         _who += f" (@{row['username']})"
     _retry = int(row.get('retry_count') or 0)
     asyncio.create_task(_queue_group_notify(
-        f"🤖 Muse-01 Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
+        f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
         f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
         f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
     # Speed: image prefetched on receive (queue_state) -> instant, no
@@ -611,7 +629,7 @@ async def queue_claim_download(request: Request):
             'file_id', 'file_unique_id', 'prompt_type', 'message_id',
             'created_at', 'claimed_at', 'retry_count')
     return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64,
-            "prefetched": bool(prefetched)}
+            "prefetched": bool(prefetched), "agent": agent}
 
 # Stuck-wake recovery (claim-time based, 2026-12-18 speed): heartbeat is
 # marked server-side at claim, agent spends no tool call on it. Normal
@@ -656,14 +674,14 @@ def _recover_stuck_rows():
                 requeued.append(u.data[0])
     return requeued, failed
 
-async def _recover_notify(requeued, failed):
+async def _recover_notify(requeued, failed, agent="Muse-01"):
     async with httpx.AsyncClient(timeout=30) as client:
         for row in requeued:
             await client.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                 json={"chat_id": _RECOVER_GROUP_ID,
                       "message_thread_id": _RECOVER_TOPIC_ID,
-                      "text": f"♻️ Muse-01 Queue #{row['id']} stuck ছিল — re-queue করা হয়েছে "
+                      "text": f"♻️ {agent} Queue #{row['id']} stuck ছিল — re-queue করা হয়েছে "
                               f"(retry {row.get('retry_count')}/3), নতুন agent নেবে।"})
         for row in failed:
             if row.get('message_id'):
@@ -679,16 +697,16 @@ async def _recover_notify(requeued, failed):
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                 json={"chat_id": _RECOVER_GROUP_ID,
                       "message_thread_id": _RECOVER_TOPIC_ID,
-                      "text": f"❌ Muse-01 Queue #{row['id']} failed — 3 retry-র পরও হয়নি, "
+                      "text": f"❌ {agent} Queue #{row['id']} failed — 3 retry-র পরও হয়নি, "
                               f"student-কে old-style error দেওয়া হয়েছে।"})
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
     """Re-queue stuck rows (working >100s from claim). Key-protected, throttled 15s."""
-    import hashlib, queue_state, time as _time
+    import queue_state, time as _time
     global _RECOVER_LAST
-    key = request.headers.get("x-queue-key", "")
-    if not _queue_key_ok(key):
+    agent = _queue_agent(request.headers.get("x-queue-key", ""))
+    if not agent:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     now = _time.monotonic()
     if now - _RECOVER_LAST < 15:
@@ -699,12 +717,217 @@ async def queue_recover(request: Request):
         queue_state.note_enqueued(row['id'])
     if requeued or failed:
         try:
-            await _recover_notify(requeued, failed)
+            await _recover_notify(requeued, failed, agent)
         except Exception as e:
             print(f"recover notify failed: {e}")
     return {"skipped": False,
             "requeued": [r['id'] for r in requeued],
             "failed": [r['id'] for r in failed]}
+
+# ── Queue finish (2026-12-18 alternate claim): key-protected delivery so
+# Muse-02 (own key) can complete a claimed row exactly like Muse-01:
+# save MCQ set, final caption + keyboard + pin, cache, mark done, group
+# update. Without this, a Muse-02 claim would stay 'working' and recover
+# would re-queue it after 100s (duplicate delivery risk).
+def _finish_clean_mcqs(mcqs):
+    """Validate + clean + balance correct-answer positions across options
+    (answers must rotate A/B/C/D, never cluster in one option)."""
+    import re as _re
+    if not isinstance(mcqs, list) or not (1 <= len(mcqs) <= 200):
+        raise ValueError("mcqs must be a list of 1-200 items")
+    letter = {'A': 0, 'B': 1, 'C': 2, 'D': 3, 'ক': 0, 'খ': 1, 'গ': 2, 'ঘ': 3}
+    cleaned = []
+    for m in mcqs:
+        if not isinstance(m, dict):
+            raise ValueError("each mcq must be an object")
+        q = str(m.get('question') or '').strip()
+        opts = m.get('options')
+        if not q or not isinstance(opts, list) or len(opts) != 4:
+            raise ValueError("each mcq needs question + exactly 4 options")
+        opts = [_re.sub(r'^\s*(?:[A-Da-dকখগঘ]\s*[).:：-]\s*)', '', str(o)).strip()
+                for o in opts]
+        if any(not o for o in opts):
+            raise ValueError("options must be non-empty")
+        ans = m.get('answer')
+        if isinstance(ans, str):
+            ans = letter.get(ans.strip().upper().rstrip('.):'), -1)
+        try:
+            ans = int(ans)
+        except (TypeError, ValueError):
+            ans = -1
+        if not (0 <= ans < 4):
+            raise ValueError("answer must be 0-3")
+        cleaned.append({'question': q, 'options': opts, 'answer': ans,
+                        'explanation': str(m.get('explanation') or '').strip()})
+    # Balanced target positions: counts differ by at most 1, order shuffled,
+    # never the same position three times in a row when avoidable.
+    targets = [i % 4 for i in range(len(cleaned))]
+    random.shuffle(targets)
+    for i in range(2, len(targets)):
+        if targets[i] == targets[i-1] == targets[i-2]:
+            for j in range(i+1, len(targets)):
+                if targets[j] != targets[i]:
+                    targets[i], targets[j] = targets[j], targets[i]
+                    break
+    for m, target in zip(cleaned, targets):
+        correct = m['options'][m['answer']]
+        rest = [o for k, o in enumerate(m['options']) if k != m['answer']]
+        random.shuffle(rest)
+        new_opts = rest[:target] + [correct] + rest[target:]
+        m['options'] = new_opts
+        m['answer'] = target
+    return cleaned
+
+
+def _finish_mark_done(row, mcqs):
+    """Sync DB part of delivery. Returns (quiz_id, caption, keyboard) or
+    (None, None, None) if the row is no longer 'working' (duplicate guard).
+    Marks the row done BEFORE the caption edit (progress-task race guard)."""
+    client = get_supabase()
+    quiz_id = uuid.uuid4().hex[:16]
+    client.table('mcqs').upsert({
+        'quiz_id': quiz_id, 'user_id': row.get('user_id'),
+        'mcqs': json.dumps(mcqs, ensure_ascii=False),
+        'source_type': 'image', 'prompt_type': row.get('prompt_type') or 'prompt_1',
+        'image_file_id': row.get('file_id'), 'chat_id': row.get('chat_id'),
+        'message_id': row.get('message_id'),
+        'created_at': datetime.now(BD_TZ).isoformat(),
+    }, on_conflict='quiz_id').execute()
+    # Cache for instant reuse on same page+type (best effort).
+    if row.get('file_unique_id'):
+        try:
+            client.table('atlasbot_mcq_cache').upsert({
+                'file_unique_id': row['file_unique_id'],
+                'prompt_type': row.get('prompt_type') or 'prompt_1',
+                'mcqs': json.dumps(mcqs, ensure_ascii=False),
+            }, on_conflict='file_unique_id,prompt_type').execute()
+        except Exception as e:
+            print(f"queue finish cache save failed q{row.get('id')}: {e}")
+    u = (client.table('atlasbot_queue')
+         .update({'status': 'done',
+                  'done_at': datetime.now(timezone.utc).isoformat()})
+         .eq('id', row['id']).eq('status', 'working').execute())
+    if not u.data:
+        return None, None, None
+    user = get_user_data(row.get('user_id')) or {}
+    type_label = PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'),
+                                          row.get('prompt_type') or '')
+    elapsed = None
+    try:
+        created = datetime.fromisoformat(str(row.get('created_at')).replace('Z', '+00:00'))
+        elapsed = (datetime.now(timezone.utc) - created).total_seconds()
+    except Exception:
+        pass
+    caption = (f"🌟 স্বাগতম প্রিয় শিক্ষার্থী {row.get('first_name') or 'Student'}..!\n"
+               f"🚀 Today Practice No: {int(user.get('practice_count') or 1):02d}\n"
+               f"✅ Total MCQ: {len(mcqs)}\n📋 Type: {type_label}"
+               + (f"\n⏱️ সময় লেগেছে: {elapsed:.1f}s" if elapsed else "")
+               + f"\n\n📊 আজকের ব্যবহার: {user.get('usage_count') or 0}"
+                 f"/{user.get('daily_limit') or 5}")
+    uid = row.get('user_id') or 0
+    keyboard = {"inline_keyboard": [
+        [{"text": "📊 Poll Solve", "callback_data": f"poll_{quiz_id}"},
+         {"text": "📝 Quiz Solve", "callback_data": f"quiz_{quiz_id}"}],
+        [{"text": "🌐 Website Exam",
+          "url": f"{PUBLIC_BASE_URL}/exam/{quiz_id}?uid={uid}"}],
+        [{"text": "🔗 Share & Challenge Your Friend",
+          "url": f"https://t.me/share/url?url=https://t.me/atlasprepbot"
+                 f"?start=quiz_{quiz_id}_c{uid}&text=🔥 ATLAS Quiz Challenge!"}],
+    ]}
+    store_exam(quiz_id, mcqs, topic=type_label,
+               image_file_id=row.get('file_id') or '',
+               chat_id=row.get('chat_id'), message_id=row.get('message_id'),
+               prompt_type=row.get('prompt_type') or 'prompt_1')
+    return quiz_id, caption, keyboard
+
+
+@app.post("/api/queue/finish")
+async def queue_finish(request: Request):
+    """Complete a claimed queue row. Body: {id, status: done|failed,
+    mcqs: [...] (done), error: str (failed)}. Key-protected; either agent
+    key works, group update carries that agent's name."""
+    agent = _queue_agent(request.headers.get("x-queue-key", ""))
+    if not agent:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "bad json"}, status_code=400)
+    qid = body.get('id')
+    status = body.get('status')
+    if not qid or status not in ('done', 'failed'):
+        return JSONResponse({"error": "id + status done|failed required"},
+                            status_code=400)
+
+    def _fetch_row():
+        r = (get_supabase().table('atlasbot_queue').select('*')
+             .eq('id', qid).limit(1).execute())
+        return r.data[0] if r.data else None
+
+    row = await _db(_fetch_row)
+    if not row:
+        return JSONResponse({"error": "queue row not found"}, status_code=404)
+    if row.get('status') != 'working':
+        return JSONResponse({"error": f"row is {row.get('status')}, not working"},
+                            status_code=409)
+
+    if status == 'failed':
+        err = str(body.get('error') or 'MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।')
+
+        def _mark_failed():
+            u = (get_supabase().table('atlasbot_queue')
+                 .update({'status': 'failed',
+                          'done_at': datetime.now(timezone.utc).isoformat(),
+                          'error': err})
+                 .eq('id', qid).eq('status', 'working').execute())
+            return bool(u.data)
+
+        if not await _db(_mark_failed):
+            return JSONResponse({"error": "row no longer working"}, status_code=409)
+        if row.get('message_id'):
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    await client.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                        json={"chat_id": int(row['chat_id']),
+                              "message_id": int(row['message_id']),
+                              "caption": f"❌ {err}",
+                              "reply_markup": {"inline_keyboard": [[
+                                  {"text": "🔄 Send Again",
+                                   "callback_data": f"genmcq_{row['prompt_type']}"}]]}})
+            except Exception as e:
+                print(f"queue finish fail caption q{qid}: {e}")
+        asyncio.create_task(_queue_group_notify(
+            f"❌ {agent} Queue #{qid} failed — student-কে error দেওয়া হয়েছে।"))
+        return {"ok": True, "id": qid, "status": "failed", "agent": agent}
+
+    try:
+        mcqs = _finish_clean_mcqs(body.get('mcqs'))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    quiz_id, caption, keyboard = await _db(_finish_mark_done, row, mcqs)
+    if not quiz_id:
+        return JSONResponse({"error": "row no longer working"}, status_code=409)
+    if row.get('message_id'):
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                    json={"chat_id": int(row['chat_id']),
+                          "message_id": int(row['message_id']),
+                          "caption": caption, "reply_markup": keyboard})
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
+                    json={"chat_id": int(row['chat_id']),
+                          "message_id": int(row['message_id']),
+                          "disable_notification": True})
+        except Exception as e:
+            print(f"queue finish caption q{qid}: {e}")
+    asyncio.create_task(_queue_group_notify(
+        f"✅ {agent} Queue #{qid} done — {len(mcqs)}টা MCQ পাঠানো হয়েছে\n"
+        f"👤 {row.get('first_name') or 'Student'}"))
+    return {"ok": True, "id": qid, "status": "done", "agent": agent,
+            "quiz_id": quiz_id, "mcq_count": len(mcqs)}
 
 @app.get("/exam/{cache_id}", response_class=HTMLResponse)
 async def serve_exam(cache_id: str, uid: int = 0, name: str = "", challenger: int = 0):
