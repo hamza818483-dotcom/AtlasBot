@@ -1285,14 +1285,9 @@ async def _send_challenge_comparison(receiver_id: int, sender_id: int, quiz_id: 
         log_error(f"Challenge comparison error: {e}")
 
 # ============================================================
-# SECTION 12: MCQ GENERATION — Gemini (cache first)
-# Set GEMINI_API_KEY on Render to enable. Without a key, cache
-# hits still work and new generation returns AI_OFF_MSG, exactly
-# as before. GEMINI_MODEL is optional (default gemini-2.5-flash).
+# SECTION 12: MCQ GENERATION — Muse queue (no AI API key)
 # ============================================================
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 
 
 def _parse_mcqs(raw: str) -> List[Dict]:
@@ -1355,51 +1350,6 @@ def _image_mime(image_bytes: bytes) -> str:
     if image_bytes[:6] in (b'GIF87a', b'GIF89a'):
         return 'image/gif'
     return 'image/jpeg'
-
-
-async def _call_gemini(parts: List[Dict]) -> Tuple[str, Optional[str]]:
-    """One generateContent call. Returns (text, error_message)."""
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL}:generateContent")
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
-            "temperature": 0.4,
-            "maxOutputTokens": 65536,
-            "responseMimeType": "application/json",
-        },
-    }
-    last_err = "AI সার্ভিসে সমস্যা হয়েছে, আবার চেষ্টা করুন।"
-    for attempt in range(2):
-        try:
-            async with httpx.AsyncClient(timeout=180) as client:
-                resp = await client.post(
-                    url, json=payload,
-                    headers={"x-goog-api-key": GEMINI_API_KEY,
-                             "Content-Type": "application/json"},
-                )
-            if resp.status_code == 200:
-                data = resp.json()
-                candidates = data.get('candidates') or []
-                if candidates:
-                    chunks = [p.get('text', '') for p in
-                              (candidates[0].get('content') or {}).get('parts') or []]
-                    text = ''.join(chunks).strip()
-                    if text:
-                        return text, None
-                log_error(f"Gemini empty response: {str(data)[:300]}")
-                return "", last_err
-            log_error(f"Gemini HTTP {resp.status_code}: {resp.text[:300]}")
-            if resp.status_code in (400, 401, 403, 404):
-                # Bad key / model — retrying will not help.
-                return "", "AI সেটআপে সমস্যা আছে, Owner-কে জানান।"
-            if resp.status_code == 429:
-                last_err = "AI লিমিট শেষ, কিছুক্ষণ পরে আবার চেষ্টা করুন।"
-        except Exception as e:
-            log_error(f"Gemini call error: {e}")
-        if attempt == 0:
-            await asyncio.sleep(2)
-    return "", last_err
 
 
 async def _prompt_text(prompt_type: str) -> str:
@@ -1495,22 +1445,7 @@ async def generate_mcq_from_image(image_bytes: bytes, prompt_type: str = 'prompt
             return clean_mcq_options(cached['mcqs']), None
     except Exception as e:
         log_error(f"cache lookup error: {e}")
-    if not GEMINI_API_KEY:
-        return [], f"⏳ Queue #{queue_no} — আপনার request queue-te ache. MCQ তৈরি হলে এখানেই quiz poll পাঠিয়ে দেওয়া হবে।"
-    prompt = await _prompt_text(prompt_type)
-    raw, error = await _call_gemini([
-        {"text": prompt},
-        {"inline_data": {"mime_type": _image_mime(image_bytes),
-                         "data": base64.b64encode(image_bytes).decode()}},
-    ])
-    if error:
-        return [], error
-    mcqs = _parse_mcqs(raw)
-    if not mcqs:
-        if prompt_type == 'qbm_extract':
-            return [], "📌 পেইজে কোনো MCQ পাওয়া যায়নি।"
-        return [], "MCQ তৈরি করা যায়নি, আরেকবার চেষ্টা করুন।"
-    return mcqs, None
+    return [], f"⏳ Queue #{queue_no} — আপনার request queue-te ache. MCQ তৈরি হলে এখানেই quiz poll পাঠিয়ে দেওয়া হবে।"
 
 
 async def generate_mcq_from_text(text: str, prompt_type: str = 'prompt_1', maximize: bool = False, requester: dict = None) -> Tuple[List[Dict], Optional[str]]:
@@ -1526,20 +1461,7 @@ async def generate_mcq_from_text(text: str, prompt_type: str = 'prompt_1', maxim
             return clean_mcq_options(cached['mcqs']), None
     except Exception as e:
         log_error(f"cache lookup error: {e}")
-    if not GEMINI_API_KEY:
-        return [], f"⏳ Queue #{queue_no} — আপনার request queue-te ache. MCQ তৈরি হলে এখানেই quiz poll পাঠিয়ে দেওয়া হবে।"
-    prompt = await _prompt_text(prompt_type)
-    if maximize:
-        prompt += "\n-সোর্সের সব তথ্য থেকে যত বেশি সম্ভব MCQ বানাও।"
-    raw, error = await _call_gemini([
-        {"text": f"{prompt}\n\n--- SOURCE TEXT ---\n{text}"},
-    ])
-    if error:
-        return [], error
-    mcqs = _parse_mcqs(raw)
-    if not mcqs:
-        return [], "MCQ তৈরি করা যায়নি, আরো তথ্য দিয়ে আবার চেষ্টা করুন।"
-    return mcqs, None
+    return [], f"⏳ Queue #{queue_no} — আপনার request queue-te ache. MCQ তৈরি হলে এখানেই quiz poll পাঠিয়ে দেওয়া হবে।"
 
 
 async def cmd_atlas(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
