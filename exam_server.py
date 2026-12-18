@@ -493,6 +493,58 @@ async def queue_pending(resync: int = 0):
             queue_state.abort_resync()
     return {"pending": queue_state.pending_count(), "source": "memory"}
 
+# Claim key hash only in code; the key itself lives in the Muse hook script.
+_QUEUE_CLAIM_KEY_SHA256 = "45b11b698eda523c6d1fe49cca00c898a96cfcbccb9bcb5b0fec3a15b57a2767"
+
+def _claim_one_queue_row():
+    """Atomically claim the oldest pending row (update guarded by status)."""
+    client = get_supabase()
+    for _ in range(5):
+        r = (client.table('atlasbot_queue').select('*')
+             .eq('status', 'pending').order('id').limit(1).execute())
+        if not r.data:
+            return None
+        row = r.data[0]
+        u = (client.table('atlasbot_queue')
+             .update({'status': 'working',
+                      'claimed_at': datetime.now(timezone.utc).isoformat()})
+             .eq('id', row['id']).eq('status', 'pending').execute())
+        if u.data:
+            return u.data[0]
+    return None
+
+@app.post("/api/queue/claim-download")
+async def queue_claim_download(request: Request):
+    """Hook fast path: claim ONE row + return its image (base64) so the
+    Muse agent starts with the image already on disk. Key-protected;
+    memory check first so empty polls never touch the DB."""
+    import hashlib, queue_state
+    key = request.headers.get("x-queue-key", "")
+    if hashlib.sha256(key.encode()).hexdigest() != _QUEUE_CLAIM_KEY_SHA256:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    if queue_state.pending_count() == 0 and not queue_state.needs_resync():
+        return {"row": None}
+    row = await _db(_claim_one_queue_row)
+    if not row:
+        return {"row": None}
+    queue_state.note_left_pending(row['id'])
+    image_b64 = None
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            gf = await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+                json={"file_id": row['file_id']})
+            file_path = gf.json()["result"]["file_path"]
+            img = await client.get(
+                f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
+            image_b64 = base64.b64encode(img.content).decode()
+    except Exception as e:
+        print(f"claim-download image fetch failed q{row['id']}: {e}")
+    keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
+            'file_id', 'file_unique_id', 'prompt_type', 'message_id',
+            'created_at', 'claimed_at')
+    return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64}
+
 @app.get("/exam/{cache_id}", response_class=HTMLResponse)
 async def serve_exam(cache_id: str, uid: int = 0, name: str = "", challenger: int = 0):
     data = (await _db(_get_exam, cache_id))

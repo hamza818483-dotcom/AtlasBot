@@ -2450,6 +2450,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 raise
             image_bytes = bytes(await file.download_as_bytearray())
             file_id = photo.file_id
+            file_unique_id = photo.file_unique_id
         elif update.message.document:
             document = update.message.document
             if document.file_size and document.file_size > TELEGRAM_MAX_FILE_SIZE:
@@ -2476,6 +2477,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 raise
             image_bytes = bytes(await file.download_as_bytearray())
             file_id = document.file_id
+            file_unique_id = document.file_unique_id
             if (document.mime_type or "").startswith("application/pdf"):
                 try:
                     from pdf2image import convert_from_bytes
@@ -2494,6 +2496,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         context.user_data['pending_image'] = None  # RAM guard: bytes not held; re-fetched by file_id on demand
         context.user_data['pending_image_file_id'] = file_id
+        context.user_data['pending_image_unique_id'] = file_unique_id
         try:
             await instant_msg.delete()
         except Exception:
@@ -2762,7 +2765,8 @@ async def _get_pending_image_bytes(context) -> Optional[bytes]:
 
 # ── Muse queue: enqueue image MCQ request ──
 def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: str,
-                        file_id: str, prompt_type: str, message_id: int = None) -> Tuple[Optional[int], int, bool]:
+                        file_id: str, prompt_type: str, message_id: int = None,
+                        file_unique_id: str = None) -> Tuple[Optional[int], int, bool]:
     """Insert queue row. Returns (queue_id, position, is_duplicate).
     Duplicate = same user+file+type pending/working within last 2 minutes."""
     client = get_supabase()
@@ -2781,6 +2785,7 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
             'user_id': user_id, 'chat_id': chat_id, 'username': username,
             'first_name': first_name, 'kind': 'image', 'file_id': file_id,
             'prompt_type': prompt_type, 'status': 'pending', 'message_id': message_id,
+            'file_unique_id': file_unique_id,
         }).execute()
     except Exception:
         # Partial unique index: active duplicate (double-tap race) -> existing row.
@@ -2856,6 +2861,67 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
         prog.cancel()
 
 
+def _mcq_cache_lookup(file_unique_id: str, prompt_type: str):
+    """Same page (file_unique_id) + same type generated before -> reuse set."""
+    if not file_unique_id:
+        return None
+    try:
+        r = (get_supabase().table('atlasbot_mcq_cache').select('mcqs')
+             .eq('file_unique_id', file_unique_id)
+             .eq('prompt_type', prompt_type).limit(1).execute())
+        if r.data:
+            mcqs = r.data[0]['mcqs']
+            return json.loads(mcqs) if isinstance(mcqs, str) else mcqs
+    except Exception as e:
+        log_error(f"mcq cache lookup failed: {e}")
+    return None
+
+
+async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
+                               file_id, cached_mcqs, started) -> bool:
+    """Cache hit: instant old-style delivery by the bot itself (no queue)."""
+    try:
+        mcqs = shuffle_mcq_answers(clean_mcq_options(
+            [dict(m) for m in cached_mcqs]))
+        await _db(increment_usage, user.id)
+        quiz_id = await save_mcq(
+            user_id=user.id, mcqs=mcqs, source_type='image',
+            prompt_type=prompt_type, image_file_id=file_id,
+            chat_id=query.message.chat_id,
+            message_id=query.message.message_id)
+        u = (await _db(get_user, user.id)) or {}
+        caption = generate_caption(
+            {'first_name': user.first_name or 'User'},
+            u.get('practice_count', 1) or 1, len(mcqs), type_label,
+            elapsed_secs=time.time() - started)
+        caption += (f"\n\n📊 আজকের ব্যবহার: {u.get('usage_count', 0) or 0}"
+                    f"/{u.get('daily_limit', 5) or 5}")
+        await query.message.edit_caption(
+            caption=caption,
+            reply_markup=InlineKeyboardMarkup(
+                mcq_set_keyboard(quiz_id, user.id)))
+        try:
+            await context.bot.pin_chat_message(
+                chat_id=query.message.chat_id,
+                message_id=query.message.message_id,
+                disable_notification=True)
+        except Exception:
+            pass
+        try:
+            await context.bot.send_message(
+                chat_id=QUEUE_GROUP_ID,
+                text=f"⚡ Cache hit — {type_label}, {len(mcqs)}টা MCQ instant "
+                     f"দেওয়া হয়েছে ({user.first_name or 'Student'})",
+                message_thread_id=QUEUE_TOPIC_ID)
+        except Exception:
+            pass
+        log(f"⚡ MCQ cache hit ({prompt_type}) user={user.id} quiz={quiz_id}")
+        return True
+    except Exception as e:
+        log_error(f"cached delivery failed, falling back to queue: {e}")
+        return False
+
+
 async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Type button click -> Muse queue, student flow EXACTLY as API era:
     photo caption live-progress, then final caption + mcq_set_keyboard + pin
@@ -2870,11 +2936,18 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
         await query.message.reply_text("⏳ সেশন শেষ হয়ে গেছে (expired)।\n📸 অনুগ্রহ করে ছবিটি আবার পাঠান।")
         return
     type_label = await _db(get_prompt_display_name, prompt_type)
+    started = time.time()
+    unique_id = context.user_data.get('pending_image_unique_id', '')
+    cached = await _db(_mcq_cache_lookup, unique_id, prompt_type)
+    if cached and await _deliver_cached_mcqs(
+            query, context, user, prompt_type, type_label, file_id,
+            cached, started):
+        return
     try:
         qid, position, is_dup = await _db(
             enqueue_mcq_request, user.id, query.message.chat_id,
             user.username or '', user.first_name or '', file_id, prompt_type,
-            query.message.message_id)
+            query.message.message_id, unique_id or None)
     except Exception as e:
         log_error(f"enqueue failed: {e}")
         try:
