@@ -1443,7 +1443,7 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
             return
         _pending_queue.append({'queue_no': queue_no, 'type': prompt_type,
                                'requester': requester or {}, 'status': 'pending',
-                               'ts': int(time.time())})
+                               'ts': int(time.time()), 'text': (text or '')[:4000]})
         r = requester or {}
         caption = (
             f"📥 Queue #{queue_no}\n"
@@ -1457,11 +1457,19 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
             data["message_thread_id"] = int(QUEUE_TOPIC_ID)
         async with httpx.AsyncClient(timeout=30) as client:
             if image_bytes:
-                await client.post(
+                resp = await client.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
                     data=data,
                     files={"photo": ("request.jpg", image_bytes, "image/jpeg")},
                 )
+                try:
+                    photos = resp.json().get('result', {}).get('photo', [])
+                    if photos:
+                        for item in _pending_queue:
+                            if item['queue_no'] == queue_no:
+                                item['image_file_id'] = photos[-1]['file_id']
+                except Exception:
+                    pass
             else:
                 data["text"] = caption + (f"\n\n{(text or '')[:3000]}" if text else "")
                 data.pop("caption", None)
