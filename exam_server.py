@@ -785,6 +785,16 @@ def _finish_mark_done(row, mcqs):
     Marks the row done BEFORE the caption edit (progress-task race guard)."""
     client = get_supabase()
     quiz_id = uuid.uuid4().hex[:16]
+    # Fetch user data in parallel with the DB writes below (speed).
+    import threading
+    _user_box = {}
+    def _fetch_user():
+        try:
+            _user_box['user'] = get_user_data(row.get('user_id')) or {}
+        except Exception:
+            _user_box['user'] = {}
+    _ut = threading.Thread(target=_fetch_user, daemon=True)
+    _ut.start()
     client.table('mcqs').upsert({
         'quiz_id': quiz_id, 'user_id': row.get('user_id'),
         'mcqs': json.dumps(mcqs, ensure_ascii=False),
@@ -813,7 +823,8 @@ def _finish_mark_done(row, mcqs):
          .eq('id', row['id']).eq('status', 'working').execute())
     if not u.data:
         return None, None, None
-    user = get_user_data(row.get('user_id')) or {}
+    _ut.join(timeout=10)
+    user = _user_box.get('user') or {}
     type_label = PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'),
                                           row.get('prompt_type') or '')
     elapsed = None
