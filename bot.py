@@ -2760,7 +2760,7 @@ async def _get_pending_image_bytes(context) -> Optional[bytes]:
 
 # ── Muse queue: enqueue image MCQ request ──
 def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: str,
-                        file_id: str, prompt_type: str) -> Tuple[Optional[int], int, bool]:
+                        file_id: str, prompt_type: str, message_id: int = None) -> Tuple[Optional[int], int, bool]:
     """Insert queue row. Returns (queue_id, position, is_duplicate).
     Duplicate = same user+file+type pending/working within last 2 minutes."""
     client = get_supabase()
@@ -2778,7 +2778,7 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
         ins = client.table('atlasbot_queue').insert({
             'user_id': user_id, 'chat_id': chat_id, 'username': username,
             'first_name': first_name, 'kind': 'image', 'file_id': file_id,
-            'prompt_type': prompt_type, 'status': 'pending',
+            'prompt_type': prompt_type, 'status': 'pending', 'message_id': message_id,
         }).execute()
     except Exception:
         # Partial unique index: active duplicate (double-tap race) -> existing row.
@@ -2821,8 +2821,38 @@ async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id
             log_error(f"queue group notify failed: {e2}")
 
 
+def _queue_status(qid: int) -> str:
+    try:
+        r = get_supabase().table('atlasbot_queue').select('status').eq('id', qid).limit(1).execute()
+        return r.data[0]['status'] if r.data else 'done'
+    except Exception:
+        return 'working'
+
+
+async def _queue_progress_task(message, qid: int, type_label: str) -> None:
+    """Old API-era live progress: caption of the photo message edits every
+    ~1.5s (live_progress_task, ETA 12) until Muse delivers the final
+    caption (queue row done/failed). Student sees exactly the old sequence;
+    queue info stays internal/group-only."""
+    async def _edit_cap(t):
+        await message.edit_caption(caption=t)
+    prog = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
+    try:
+        for _ in range(180):  # max ~30 min
+            await asyncio.sleep(10)
+            status = await _db(_queue_status, qid)
+            if status in ('done', 'failed'):
+                break
+    except asyncio.CancelledError:
+        pass
+    finally:
+        prog.cancel()
+
+
 async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Type button click -> enqueue for Muse (no external generation service)."""
+    """Type button click -> Muse queue, student flow EXACTLY as API era:
+    photo caption live-progress, then final caption + mcq_set_keyboard + pin
+    (delivered by Muse). No queue wording to the student."""
     user = query.from_user
     file_id = context.user_data.get('pending_image_file_id', '')
     if not file_id:
@@ -2832,48 +2862,24 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
             pass
         await query.message.reply_text("⏳ সেশন শেষ হয়ে গেছে (expired)।\n📸 অনুগ্রহ করে ছবিটি আবার পাঠান।")
         return
-    allowed, usage, limit, is_perm = await _db(check_access, user.id)
-    if not allowed:
-        if is_perm:
-            await query.message.reply_text(f"❌ আপনার আজকের লিমিট ({limit}) শেষ। আগামীকাল আবার চেষ্টা করুন।")
-        else:
-            await query.message.reply_text(PREMIUM_MSG)
-        return
+    type_label = await _db(get_prompt_display_name, prompt_type)
     try:
         qid, position, is_dup = await _db(
             enqueue_mcq_request, user.id, query.message.chat_id,
-            user.username or '', user.first_name or '', file_id, prompt_type)
+            user.username or '', user.first_name or '', file_id, prompt_type,
+            query.message.message_id)
     except Exception as e:
         log_error(f"enqueue failed: {e}")
-        await query.message.reply_text(BUSY_MSG)
-        return
-    type_label = await _db(get_prompt_display_name, prompt_type)
-    if is_dup:
         try:
-            await query.message.edit_reply_markup(reply_markup=None)
+            await query.message.edit_caption(caption=BUSY_MSG)
         except Exception:
             pass
-        context.user_data.pop('pending_image', None)
-        context.user_data.pop('pending_image_file_id', None)
-        await query.message.reply_text(
-            f"⏳ তোমার request আগেই Queue #{qid}-তে আছে ({type_label})।\n"
-            f"MCQ ready হলে এখানেই পাবে, আবার click করতে হবে না।")
         return
-    # Remove type buttons so the same image is not queued twice by re-click.
-    try:
-        await query.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    context.user_data.pop('pending_image', None)
-    context.user_data.pop('pending_image_file_id', None)
-    await query.message.reply_text(
-        f"✅ তোমার request Queue #{qid}-তে জমা হয়েছে!\n"
-        f"📋 Type: {type_label}\n"
-        f"🔢 Queue-তে তোমার অবস্থান: {position}\n\n"
-        f"⏳ MCQ তৈরি হচ্ছে — ready হলে এখানেই quiz poll পাবে।")
-    await _db(increment_usage, user.id)
-    await _notify_queue_group(context, qid, prompt_type, user, file_id)
-    log(f"📥 Queue #{qid} enqueued ({prompt_type}) user={user.id} pos={position}")
+    if not is_dup:
+        await _db(increment_usage, user.id)
+        await _notify_queue_group(context, qid, prompt_type, user, file_id)
+    log(f"📥 Queue #{qid} enqueued ({prompt_type}) user={user.id} pos={position} dup={is_dup}")
+    asyncio.create_task(_queue_progress_task(query.message, qid, type_label))
 
 
 # ── v4.0: Creative (জ্ঞানমূলক/অনুধাবনমূলক) from fresh image ──
