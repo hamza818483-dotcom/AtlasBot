@@ -62,6 +62,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 AI_OFF_MSG = "⏸️ MCQ তৈরি এখন সাময়িকভাবে বন্ধ আছে। নতুন সিস্টেম চালু হলে আবার চেষ্টা করুন।"
 
+# Muse queue system: image + type button -> queue row -> Muse makes MCQs.
+QUEUE_GROUP_ID = -1005837164302  # "Request Update" group
+QUEUE_TOPIC_ID = None  # "Muse-01" topic/thread id — set when known
+
 SUPABASE_URL = "https://wbdyjpjbczfunyhhmtry.supabase.co"
 SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndiZHlqcGpiY3pmdW55aGhtdHJ5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA2OTI5ODAsImV4cCI6MjA5NjI2ODk4MH0.0WR1sgVsl_1XWZfSd0Pwoe6Uxp-2GMTksfseMn5aWjg"
 SUPABASE_BACKUP_URL = os.getenv("SUPABASE_BACKUP_URL", "").rstrip("/")
@@ -2753,69 +2757,97 @@ async def _get_pending_image_bytes(context) -> Optional[bytes]:
         return None
 
 
+
+# ── Muse queue: enqueue image MCQ request ──
+def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: str,
+                        file_id: str, prompt_type: str) -> Tuple[Optional[int], int, bool]:
+    """Insert queue row. Returns (queue_id, position, is_duplicate).
+    Duplicate = same user+file+type pending/working within last 2 minutes."""
+    client = get_supabase()
+    since = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    dup = (client.table('atlasbot_queue').select('id')
+           .eq('user_id', user_id).eq('file_id', file_id).eq('prompt_type', prompt_type)
+           .in_('status', ['pending', 'working']).gte('created_at', since)
+           .order('id', desc=True).limit(1).execute())
+    if dup.data:
+        qid = dup.data[0]['id']
+        ahead = (client.table('atlasbot_queue').select('id', count='exact')
+                 .eq('status', 'pending').lt('id', qid).execute())
+        return qid, (ahead.count or 0) + 1, True
+    ins = client.table('atlasbot_queue').insert({
+        'user_id': user_id, 'chat_id': chat_id, 'username': username,
+        'first_name': first_name, 'kind': 'image', 'file_id': file_id,
+        'prompt_type': prompt_type, 'status': 'pending',
+    }).execute()
+    qid = ins.data[0]['id']
+    ahead = (client.table('atlasbot_queue').select('id', count='exact')
+             .eq('status', 'pending').lt('id', qid).execute())
+    return qid, (ahead.count or 0) + 1, False
+
+
+async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id: str) -> None:
+    type_label = await _db(get_prompt_display_name, prompt_type)
+    who = user.first_name or 'Student'
+    if user.username:
+        who += f" (@{user.username})"
+    caption = (f"📥 Queue #{qid} — নতুন MCQ request\n"
+               f"📋 Type: {type_label}\n"
+               f"👤 {who}\n"
+               f"⏳ Muse কাজ শুরু করবে")
+    kwargs = {}
+    if QUEUE_TOPIC_ID:
+        kwargs['message_thread_id'] = QUEUE_TOPIC_ID
+    try:
+        await context.bot.send_photo(chat_id=QUEUE_GROUP_ID, photo=file_id,
+                                     caption=caption, **kwargs)
+    except Exception as e:
+        log_error(f"queue group photo notify failed: {e}")
+        try:
+            await context.bot.send_message(chat_id=QUEUE_GROUP_ID, text=caption, **kwargs)
+        except Exception as e2:
+            log_error(f"queue group notify failed: {e2}")
+
+
 async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Type button click -> enqueue for Muse (no external generation service)."""
     user = query.from_user
-    user_id = user.id
-    image_bytes = await _get_pending_image_bytes(context)
-    if not image_bytes:
+    file_id = context.user_data.get('pending_image_file_id', '')
+    if not file_id:
         try:
             await query.answer("⏳ সেশন শেষ হয়ে গেছে — ছবিটি আবার পাঠান", show_alert=True)
         except Exception:
             pass
         await query.message.reply_text("⏳ সেশন শেষ হয়ে গেছে (expired)।\n📸 অনুগ্রহ করে ছবিটি আবার পাঠান।")
         return
-    async def _edit_cap(t):
-        await query.message.edit_caption(caption=t)
-    type_label = (await _db(get_prompt_display_name, prompt_type))
-    prog_task = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
-    _gen_start = time.time()
     try:
-        mcqs, error = await generate_mcq_from_image(image_bytes, prompt_type)
-        gen_elapsed = time.time() - _gen_start
-        prog_task.cancel()
-        if error:
-            retry_kb = [[InlineKeyboardButton("🔄 Send Again", callback_data=f"genmcq_{prompt_type}")]]
-            await query.message.edit_caption(caption=f"❌ {error}", reply_markup=InlineKeyboardMarkup(retry_kb))
-            return
-        if not mcqs:
-            retry_kb = [[InlineKeyboardButton("🔄 Send Again", callback_data=f"genmcq_{prompt_type}")]]
-            await query.message.edit_caption(caption="❌ কোনো MCQ তৈরি হয়নি। আরো তথ্য দিন।", reply_markup=InlineKeyboardMarkup(retry_kb))
-            return
-        image_file_id = context.user_data.get('pending_image_file_id', '')
-        src_hash = hashlib.md5(image_bytes).hexdigest() + f"_{prompt_type}"
-        _ts = time.time()
-        quiz_id = await save_mcq(user_id=user_id, mcqs=(await _db(apply_tag_exp, clean_mcq_options(mcqs))), source_type='image', prompt_type=prompt_type, image_file_id=image_file_id, chat_id=None, message_id=None, source_hash=src_hash)
-        log(f"⏱️ [genmcq] gen={gen_elapsed:.1f}s save_mcq={time.time()-_ts:.1f}s TOTAL_so_far={time.time()-_gen_start:.1f}s")
-        new_usage = (await _db(increment_usage, user_id))
-        user_data = (await _db(get_user, user_id))
-        practice_no = user_data.get('practice_count', 1) if user_data else 1
-        prompt_name = (await _db(get_prompt_display_name, prompt_type))
-        allowed, usage, limit, is_perm = (await _db(check_access, user_id))
-        caption = generate_caption({'first_name': user.first_name or 'User'}, practice_no, len(mcqs), prompt_name, elapsed_secs=gen_elapsed)
-        keyboard = mcq_set_keyboard(quiz_id, user_id)
-        full_caption = f"{caption}\n\n📊 আজকের ব্যবহার: {new_usage}/{limit}"
-        await query.message.edit_caption(caption=full_caption, reply_markup=InlineKeyboardMarkup(keyboard))
-        try:
-            await query.message.pin(disable_notification=True)
-            pinned_msg_id = query.message.message_id
-            pinned_chat_id = query.message.chat_id
-            client = get_supabase()
-            client.table('mcqs').update({'chat_id': pinned_chat_id, 'message_id': pinned_msg_id}).eq('quiz_id', quiz_id).execute()
-            if quiz_id in _image_cache:
-                _image_cache[quiz_id]['chat_id'] = pinned_chat_id
-                _image_cache[quiz_id]['message_id'] = pinned_msg_id
-        except Exception as e:
-            log_error(f"Pin message failed: {e}")
-        context.user_data.pop('pending_image', None)
-        context.user_data.pop('pending_image_file_id', None)
-        log(f"✅ MCQ generated: {quiz_id} ({len(mcqs)} questions, prompt: {prompt_type})")
+        qid, position, is_dup = await _db(
+            enqueue_mcq_request, user.id, query.message.chat_id,
+            user.username or '', user.first_name or '', file_id, prompt_type)
     except Exception as e:
-        prog_task.cancel()
-        log_error(f"MCQ generation handler error: {e}")
-        try:
-            await query.message.edit_caption(caption=BUSY_MSG)
-        except Exception:
-            pass
+        log_error(f"enqueue failed: {e}")
+        await query.message.reply_text(BUSY_MSG)
+        return
+    type_label = await _db(get_prompt_display_name, prompt_type)
+    if is_dup:
+        await query.message.reply_text(
+            f"⏳ তোমার request আগেই Queue #{qid}-তে আছে ({type_label})।\n"
+            f"MCQ ready হলে এখানেই পাবে, আবার click করতে হবে না।")
+        return
+    # Remove type buttons so the same image is not queued twice by re-click.
+    try:
+        await query.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    context.user_data.pop('pending_image', None)
+    context.user_data.pop('pending_image_file_id', None)
+    await query.message.reply_text(
+        f"✅ তোমার request Queue #{qid}-তে জমা হয়েছে!\n"
+        f"📋 Type: {type_label}\n"
+        f"🔢 Queue-তে তোমার অবস্থান: {position}\n\n"
+        f"⏳ MCQ তৈরি হচ্ছে — ready হলে এখানেই quiz poll পাবে।")
+    await _notify_queue_group(context, qid, prompt_type, user, file_id)
+    log(f"📥 Queue #{qid} enqueued ({prompt_type}) user={user.id} pos={position}")
+
 
 # ── v4.0: Creative (জ্ঞানমূলক/অনুধাবনমূলক) from fresh image ──
 async def handle_explain_from_pending(query, context: ContextTypes.DEFAULT_TYPE) -> None:

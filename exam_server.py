@@ -471,6 +471,20 @@ JSON only: {"items":[{"question":"...","answer":"...\\n\\n..."}]}"""
 async def health():
     return PlainTextResponse("OK")
 
+def _queue_pending_count() -> int:
+    client = get_supabase()
+    r = (client.table('atlasbot_queue').select('id', count='exact')
+         .eq('status', 'pending').execute())
+    return r.count or 0
+
+@app.get("/api/queue/pending")
+async def queue_pending():
+    """Public count-only endpoint for the Muse pickup hook (no row data)."""
+    try:
+        return {"pending": await _db(_queue_pending_count)}
+    except Exception:
+        return {"pending": 0}
+
 @app.get("/exam/{cache_id}", response_class=HTMLResponse)
 async def serve_exam(cache_id: str, uid: int = 0, name: str = "", challenger: int = 0):
     data = (await _db(_get_exam, cache_id))
