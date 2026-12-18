@@ -301,6 +301,8 @@ def _ingest_shrink(image_bytes: bytes, max_dim: int = 1200, quality: int = 80) -
         return image_bytes
 
 
+_OPT_PREFIX_RE = re.compile(r'^\s*(?:[A-Da-d]|[কখগঘ])\s*[).:\-]\s*')
+
 def clean_option_prefix(opt: str, idx: int = 0) -> str:
     """v4.0: Quiz/Poll/Web Exam অপশনের শুরুতে A)/a)/ক) ইত্যাদি prefix remove."""
     if not isinstance(opt, str):
