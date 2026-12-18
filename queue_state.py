@@ -18,6 +18,26 @@ RESYNC_INTERVAL = 600  # seconds; at most one DB resync per 10 minutes
 
 _lock = threading.Lock()
 _pending_ids = set()
+# Long-poll wake signal (2026-12-19): set iff _pending_ids is non-empty.
+# claim-download with wait_ms blocks on this (in a worker thread) instead
+# of the hook polling every 5s — enqueue signals it, claim wakes <100ms
+# later, empty wait costs zero DB queries and zero tokens.
+_pending_event = threading.Event()
+
+
+def _sync_event_locked() -> None:
+    if _pending_ids:
+        _pending_event.set()
+    else:
+        _pending_event.clear()
+
+
+def wait_pending(timeout: float) -> bool:
+    """Block until a pending row exists or timeout; True if pending."""
+    if pending_count() > 0:
+        return True
+    _pending_event.wait(max(0.0, timeout))
+    return pending_count() > 0
 _initialized = False
 _last_resync = 0.0
 # ids added/removed while a resync DB query is in flight, so the resync
@@ -30,6 +50,7 @@ _resync_in_flight = False
 def note_enqueued(qid: int) -> None:
     with _lock:
         _pending_ids.add(int(qid))
+        _sync_event_locked()
         if _resync_in_flight:
             _added_during_resync.add(int(qid))
 
@@ -37,6 +58,7 @@ def note_enqueued(qid: int) -> None:
 def note_left_pending(qid: int) -> None:
     with _lock:
         _pending_ids.discard(int(qid))
+        _sync_event_locked()
         if _resync_in_flight:
             _removed_during_resync.add(int(qid))
 
@@ -76,6 +98,7 @@ def finish_resync(db_pending_ids) -> int:
         ids -= _removed_during_resync
         _pending_ids.clear()
         _pending_ids.update(ids)
+        _sync_event_locked()
         _initialized = True
         _last_resync = time.monotonic()
         _resync_in_flight = False
