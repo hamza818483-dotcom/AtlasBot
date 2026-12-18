@@ -1418,7 +1418,7 @@ async def _prompt_text(prompt_type: str) -> str:
 # ============================================================
 
 QUEUE_GROUP_ID = os.getenv("QUEUE_GROUP_ID", "-1005837164302").strip()
-QUEUE_TOPIC_ID = os.getenv("QUEUE_TOPIC_ID", "27").strip()  # "User Requests" topic, Request Update group
+QUEUE_TOPIC_ID = 27  # "User Requests" topic, Request Update group (verified live 2026-12-18)
 _mcq_inflight = 0
 _queue_counter = 0
 QUEUE_TYPE_LABELS = {
@@ -1449,7 +1449,7 @@ async def forward_request_to_group(prompt_type: str, image_bytes: bytes = None, 
             f"Inflight: {position}"
         )
         data = {"chat_id": QUEUE_GROUP_ID, "caption": caption}
-        if QUEUE_TOPIC_ID.isdigit():
+        if QUEUE_TOPIC_ID:
             data["message_thread_id"] = int(QUEUE_TOPIC_ID)
         async with httpx.AsyncClient(timeout=30) as client:
             if image_bytes:
