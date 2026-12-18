@@ -112,3 +112,23 @@ def best_match(vec, candidates):
                 return None
             break
     return best_key, best_dist
+
+
+def best_match_vecs(vec, candidates):
+    """best_match with pre-decoded candidate vectors [(key, vec)] —
+    decode happens in background pre-warm, click path stays arithmetic."""
+    if not vec:
+        return None
+    scored = sorted((distance(vec, other), key)
+                    for key, other in candidates if other)
+    if not scored:
+        return None
+    best_dist, best_key = scored[0]
+    if best_dist > MATCH_THRESHOLD:
+        return None
+    for dist, key in scored[1:]:
+        if key != best_key:
+            if dist <= AMBIGUITY_MIN:
+                return None
+            break
+    return best_key, best_dist

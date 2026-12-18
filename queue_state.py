@@ -279,3 +279,24 @@ def get_prefetch_fp(unique_id):
         if not entry or time.monotonic() - entry['ts'] > _PREFETCH_TTL:
             return None, []
         return entry.get('fp'), list(entry.get('fp_index') or [])
+
+
+# Shared fingerprint-index cache: pre-warm fetches the recent cache
+# fingerprint list at most once per TTL across all images (egress guard
+# as the cache grows); new cache rows join matching within one TTL.
+_FP_INDEX_TTL = 300
+_fp_index_cache = (0.0, None)
+
+
+def get_fp_index_cache():
+    with _lock:
+        ts, index = _fp_index_cache
+        if index is not None and time.monotonic() - ts < _FP_INDEX_TTL:
+            return list(index)
+        return None
+
+
+def note_fp_index_cache(index) -> None:
+    global _fp_index_cache
+    with _lock:
+        _fp_index_cache = (time.monotonic(), list(index or []))

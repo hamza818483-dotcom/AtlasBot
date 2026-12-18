@@ -2945,11 +2945,20 @@ async def _prewarm_mcq_cache(file_unique_id: str, image_bytes: bytes = None) -> 
     index for near-duplicate matching. NOTE: this is cache lookup only —
     no MCQ generation happens before the student picks a type."""
     try:
+        cached_index = queue_state.get_fp_index_cache()
         cache, fp_index, fp_vec = await asyncio.gather(
             _db(_mcq_cache_lookup_all, file_unique_id),
-            _db(_mcq_cache_fp_index),
+            asyncio.sleep(0, result=cached_index) if cached_index is not None
+            else _db(_mcq_cache_fp_index),
             _db(page_fp.fingerprint, image_bytes) if image_bytes
             else asyncio.sleep(0, result=None))
+        if cached_index is None:
+            queue_state.note_fp_index_cache(fp_index)
+        # Pre-decode fingerprints here (background) so the click path
+        # only does distance arithmetic.
+        for r in fp_index:
+            if 'vec' not in r:
+                r['vec'] = page_fp.decode(r.get('phash'))
         queue_state.note_prefetch_cache(file_unique_id, cache)
         queue_state.note_prefetch_fp(file_unique_id, fp_vec, fp_index)
     except Exception:
@@ -3038,9 +3047,11 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
     if os.getenv('PHASH_CACHE_ENABLED', '1') != '0':
         try:
             fp_vec, fp_index = queue_state.get_prefetch_fp(unique_id)
-            match = page_fp.best_match(
+            match = page_fp.best_match_vecs(
                 fp_vec,
-                [(r['file_unique_id'], r.get('phash')) for r in fp_index
+                [(r['file_unique_id'],
+                  r.get('vec') or page_fp.decode(r.get('phash')))
+                 for r in fp_index
                  if r.get('prompt_type') == prompt_type
                  and r.get('file_unique_id') != unique_id])
             if match:
