@@ -2814,7 +2814,7 @@ async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id
     caption = (f"📥 Queue #{qid} — নতুন MCQ request\n"
                f"📋 Type: {type_label}\n"
                f"👤 {who}\n"
-               f"⏳ Muse-01 কাজ শুরু করবে")
+               f"⏳ Muse-01/Muse-02 কাজ শুরু করবে")
     kwargs = {}
     if QUEUE_TOPIC_ID:
         kwargs['message_thread_id'] = QUEUE_TOPIC_ID
