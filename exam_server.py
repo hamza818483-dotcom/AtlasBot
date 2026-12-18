@@ -495,8 +495,20 @@ async def queue_pending(resync: int = 0):
             queue_state.abort_resync()
     return {"pending": queue_state.pending_count(), "source": "memory"}
 
-# Claim key hash only in code; the key itself lives in the Muse hook script.
-_QUEUE_CLAIM_KEY_SHA256 = "45b11b698eda523c6d1fe49cca00c898a96cfcbccb9bcb5b0fec3a15b57a2767"
+# Owner-managed queue key: QUEUE_KEY env var (Render dashboard > atlasbot-q4f4
+# > Environment) is authoritative when set, so the owner can view/rotate it.
+# Until then, fallback hash below matches the rotated key in Muse's local
+# 600-perm file (~/.config/atlasbot/queue_key); the key value is never in repo.
+_QUEUE_CLAIM_KEY_SHA256 = "fa5f76da6a05bf46d1a72a1513b905283ade066b2161d4861cf9460a3e69e30f"
+
+
+def _queue_key_ok(key: str) -> bool:
+    import hashlib, hmac
+    env_key = os.getenv("QUEUE_KEY", "").strip()
+    if env_key:
+        return hmac.compare_digest(key or "", env_key)
+    return hmac.compare_digest(
+        hashlib.sha256((key or "").encode()).hexdigest(), _QUEUE_CLAIM_KEY_SHA256)
 
 def _claim_one_queue_row():
     """Atomically claim the oldest pending row (update guarded by status)."""
@@ -561,7 +573,7 @@ async def queue_claim_download(request: Request):
     memory check first so empty polls never touch the DB."""
     import hashlib, queue_state
     key = request.headers.get("x-queue-key", "")
-    if hashlib.sha256(key.encode()).hexdigest() != _QUEUE_CLAIM_KEY_SHA256:
+    if not _queue_key_ok(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if queue_state.pending_count() == 0 and not queue_state.needs_resync():
         return {"row": None}
@@ -676,7 +688,7 @@ async def queue_recover(request: Request):
     import hashlib, queue_state, time as _time
     global _RECOVER_LAST
     key = request.headers.get("x-queue-key", "")
-    if hashlib.sha256(key.encode()).hexdigest() != _QUEUE_CLAIM_KEY_SHA256:
+    if not _queue_key_ok(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     now = _time.monotonic()
     if now - _RECOVER_LAST < 15:
