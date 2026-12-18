@@ -793,16 +793,20 @@ def _finish_mark_done(row, mcqs):
         'message_id': row.get('message_id'),
         'created_at': datetime.now(BD_TZ).isoformat(),
     }, on_conflict='quiz_id').execute()
-    # Cache for instant reuse on same page+type (best effort).
+    # Cache for instant reuse on same page+type (best effort, background
+    # thread so it never delays student delivery).
     if row.get('file_unique_id'):
-        try:
-            client.table('atlasbot_mcq_cache').upsert({
-                'file_unique_id': row['file_unique_id'],
-                'prompt_type': row.get('prompt_type') or 'prompt_1',
-                'mcqs': json.dumps(mcqs, ensure_ascii=False),
-            }, on_conflict='file_unique_id,prompt_type').execute()
-        except Exception as e:
-            print(f"queue finish cache save failed q{row.get('id')}: {e}")
+        def _cache_save():
+            try:
+                get_supabase().table('atlasbot_mcq_cache').upsert({
+                    'file_unique_id': row['file_unique_id'],
+                    'prompt_type': row.get('prompt_type') or 'prompt_1',
+                    'mcqs': json.dumps(mcqs, ensure_ascii=False),
+                }, on_conflict='file_unique_id,prompt_type').execute()
+            except Exception as e:
+                print(f"queue finish cache save failed q{row.get('id')}: {e}")
+        import threading
+        threading.Thread(target=_cache_save, daemon=True).start()
     u = (client.table('atlasbot_queue')
          .update({'status': 'done',
                   'done_at': datetime.now(timezone.utc).isoformat()})
