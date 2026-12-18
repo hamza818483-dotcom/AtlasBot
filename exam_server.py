@@ -529,8 +529,18 @@ def _queue_key_ok(key: str) -> bool:
     return _queue_agent(key) is not None
 
 def _claim_one_queue_row():
-    """Atomically claim the oldest pending row (update guarded by status)."""
+    """Atomically claim the oldest pending row. Speed (2026-12-18): one
+    RPC round-trip (atlasbot_claim_one: UPDATE ... WHERE id=(oldest
+    pending FOR UPDATE SKIP LOCKED) RETURNING *) instead of select+update.
+    Falls back to the old two-trip path if the RPC ever fails."""
     client = get_supabase()
+    try:
+        r = client.rpc('atlasbot_claim_one').execute()
+        if r.data:
+            return r.data[0]
+        return None
+    except Exception as e:
+        print(f"claim rpc failed, falling back: {e}")
     for _ in range(5):
         r = (client.table('atlasbot_queue').select('*')
              .eq('status', 'pending').order('id').limit(1).execute())
@@ -584,52 +594,120 @@ async def _queue_group_notify(text: str):
     except Exception as e:
         print(f"queue group notify failed: {e}")
 
+async def _claim_image_b64(row) -> tuple:
+    """(image_b64, prefetched): prefetched bytes from image receive if
+    present, else Telegram getFile+download+shrink."""
+    import queue_state
+    prefetched = queue_state.get_prefetch_image(row.get('file_unique_id'))
+    if prefetched:
+        return base64.b64encode(prefetched).decode(), True
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            gf = await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+                json={"file_id": row['file_id']})
+            file_path = gf.json()["result"]["file_path"]
+            img = await client.get(
+                f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
+        shrunk = await _db(_claim_shrink, img.content)
+        return base64.b64encode(shrunk).decode(), False
+    except Exception as e:
+        print(f"claim-download image fetch failed q{row['id']}: {e}")
+        return None, False
+
 @app.post("/api/queue/claim-download")
 async def queue_claim_download(request: Request):
-    """Hook fast path: claim ONE row + return its image (base64) so the
-    Muse agent starts with the image already on disk. Key-protected;
-    memory check first so empty polls never touch the DB."""
+    """Hook fast path: claim up to `max` pending rows (default 1, cap 4)
+    + return their images (base64) so wake agents start with images on
+    disk. Multi-claim (2026-12-18 speed): simultaneous requests no longer
+    stagger one-per-5s-poll. Key-protected; memory check first so empty
+    polls never touch the DB (resync at most once per 10 min, same logic
+    as /api/queue/pending). Response keeps legacy row/image_b64 fields
+    (first row) plus rows=[{row,image_b64,prefetched}, ...]."""
     import queue_state
     agent = _queue_agent(request.headers.get("x-queue-key", ""))
     if not agent:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    if queue_state.pending_count() == 0 and not queue_state.needs_resync():
-        return {"row": None}
-    row = await _db(_claim_one_queue_row)
-    if not row:
-        return {"row": None}
-    queue_state.note_left_pending(row['id'])
-    _who = row.get('first_name') or 'Student'
-    if row.get('username'):
-        _who += f" (@{row['username']})"
-    _retry = int(row.get('retry_count') or 0)
-    asyncio.create_task(_queue_group_notify(
-        f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
-        f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
-        f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
-    # Speed: image prefetched on receive (queue_state) -> instant, no
-    # Telegram getFile+download round-trips on the claim path.
-    prefetched = queue_state.get_prefetch_image(row.get('file_unique_id'))
-    image_b64 = None
-    if prefetched:
-        image_b64 = base64.b64encode(prefetched).decode()
-    else:
-        try:
-            async with httpx.AsyncClient(timeout=30) as client:
-                gf = await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
-                    json={"file_id": row['file_id']})
-                file_path = gf.json()["result"]["file_path"]
-                img = await client.get(
-                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}")
-                image_b64 = base64.b64encode(_claim_shrink(img.content)).decode()
-        except Exception as e:
-            print(f"claim-download image fetch failed q{row['id']}: {e}")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    max_claim = max(1, min(4, int((body or {}).get("max", 1) or 1)))
+    if queue_state.pending_count() == 0:
+        if not queue_state.needs_resync():
+            return {"row": None, "rows": []}
+        # Same begin/finish resync as pending: one DB check, then memory
+        # is trusted again for RESYNC_INTERVAL (empty polls stay DB-free).
+        if queue_state.begin_resync():
+            try:
+                ids = await _db(_queue_pending_ids)
+                queue_state.finish_resync(ids)
+            except Exception:
+                queue_state.abort_resync()
+                return {"row": None, "rows": []}
+        if queue_state.pending_count() == 0:
+            return {"row": None, "rows": []}
+    rows = []
+    for _ in range(max_claim):
+        if rows and queue_state.pending_count() == 0:
+            break
+        row = await _db(_claim_one_queue_row)
+        if not row:
+            if not rows:
+                # Memory said pending, DB says none: resync next poll.
+                queue_state.force_resync_next()
+            break
+        queue_state.note_left_pending(row['id'])
+        rows.append(row)
+    if not rows:
+        return {"row": None, "rows": []}
+    for row in rows:
+        _who = row.get('first_name') or 'Student'
+        if row.get('username'):
+            _who += f" (@{row['username']})"
+        _retry = int(row.get('retry_count') or 0)
+        asyncio.create_task(_queue_group_notify(
+            f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
+            f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
+            f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
+    images = await asyncio.gather(*[_claim_image_b64(r) for r in rows])
     keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
             'file_id', 'file_unique_id', 'prompt_type', 'message_id',
             'created_at', 'claimed_at', 'retry_count')
-    return {"row": {k: row.get(k) for k in keep}, "image_b64": image_b64,
-            "prefetched": bool(prefetched), "agent": agent}
+    out_rows = []
+    for row, (image_b64, prefetched) in zip(rows, images):
+        out = {k: row.get(k) for k in keep}
+        # Caption usage numbers stashed by bot at enqueue (speed: deliver
+        # needs no usage SQL query; absent -> deliver falls back).
+        usage = queue_state.get_usage(row['id'])
+        if usage:
+            out['u_usage_count'] = usage.get('usage_count')
+            out['u_daily_limit'] = usage.get('daily_limit')
+            out['u_practice_count'] = usage.get('practice_count')
+        out_rows.append({"row": out, "image_b64": image_b64,
+                         "prefetched": prefetched})
+    first = out_rows[0]
+    return {"row": first["row"], "image_b64": first["image_b64"],
+            "prefetched": first["prefetched"], "rows": out_rows,
+            "agent": agent}
+
+@app.post("/api/queue/progress-stop")
+async def queue_progress_stop(request: Request):
+    """Deliver fast path (2026-12-18): cancel+await the request's live
+    progress caption task so the final caption edit lands immediately,
+    no race-guard sleep. Key-protected; unknown qid is a harmless no-op
+    (deliver then falls back to its old sleep)."""
+    import queue_state
+    agent = _queue_agent(request.headers.get("x-queue-key", ""))
+    if not agent:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+        qid = int(body.get("queue_id"))
+    except Exception:
+        return JSONResponse({"error": "bad queue_id"}, status_code=400)
+    stopped = await queue_state.stop_progress(qid)
+    return {"ok": True, "queue_id": qid, "stopped": stopped}
 
 # Stuck-wake recovery (claim-time based, 2026-12-18 speed): heartbeat is
 # marked server-side at claim, agent spends no tool call on it. Normal
@@ -808,11 +886,23 @@ def _finish_mark_done(row, mcqs):
     if row.get('file_unique_id'):
         def _cache_save():
             try:
-                get_supabase().table('atlasbot_mcq_cache').upsert({
+                payload = {
                     'file_unique_id': row['file_unique_id'],
                     'prompt_type': row.get('prompt_type') or 'prompt_1',
                     'mcqs': json.dumps(mcqs, ensure_ascii=False),
-                }, on_conflict='file_unique_id,prompt_type').execute()
+                }
+                # Near-duplicate fingerprint from prefetched page bytes
+                # (background thread; absent bytes -> exact cache only).
+                try:
+                    import page_fp, queue_state as _qs
+                    _img = _qs.get_prefetch_image(row['file_unique_id'])
+                    _ph = page_fp.encode(page_fp.fingerprint(_img)) if _img else None
+                    if _ph:
+                        payload['phash'] = _ph
+                except Exception:
+                    pass
+                get_supabase().table('atlasbot_mcq_cache').upsert(
+                    payload, on_conflict='file_unique_id,prompt_type').execute()
             except Exception as e:
                 print(f"queue finish cache save failed q{row.get('id')}: {e}")
         import threading
@@ -899,6 +989,8 @@ async def queue_finish(request: Request):
 
         if not await _db(_mark_failed):
             return JSONResponse({"error": "row no longer working"}, status_code=409)
+        import queue_state as _qs2
+        await _qs2.stop_progress(int(qid))
         if row.get('message_id'):
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
@@ -923,6 +1015,8 @@ async def queue_finish(request: Request):
     quiz_id, caption, keyboard = await _db(_finish_mark_done, row, mcqs)
     if not quiz_id:
         return JSONResponse({"error": "row no longer working"}, status_code=409)
+    import queue_state as _qs3
+    await _qs3.stop_progress(int(qid))
     if row.get('message_id'):
         try:
             async with httpx.AsyncClient(timeout=15) as client:

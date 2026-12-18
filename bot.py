@@ -63,6 +63,7 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 AI_OFF_MSG = "⏸️ MCQ তৈরি এখন সাময়িকভাবে বন্ধ আছে। নতুন সিস্টেম চালু হলে আবার চেষ্টা করুন।"
 
 import queue_state  # in-memory pending count for the 5s pickup poll (no DB)
+import page_fp  # near-duplicate page fingerprint for MCQ cache
 
 # Muse queue system: image + type button -> queue row -> Muse makes MCQs.
 QUEUE_GROUP_ID = -1005837164302  # "Request Update" group
@@ -743,7 +744,10 @@ def increment_new_exam_count(user_id: int) -> int:
         return new_count
     return 0
 
-def increment_usage(user_id: int) -> int:
+def increment_usage_full(user_id: int) -> Optional[Dict]:
+    """increment_usage + post-increment caption numbers from the SAME
+    get_user read (no extra query). Speed: bot stashes these per queue
+    id so claim/deliver never query usage again."""
     try:
         user = get_user(user_id)
         if user:
@@ -752,11 +756,17 @@ def increment_usage(user_id: int) -> int:
             # v4.0: track last active date for check-in streak logic
             update_user(user_id, {'usage_count': new_usage, 'practice_count': new_practice,
                                   'last_reset': user.get('last_reset') or datetime.now(BD_TZ).strftime('%Y-%m-%d')})
-            return new_usage
-        return 0
+            return {'usage_count': new_usage,
+                    'daily_limit': user.get('daily_limit', 5) or 5,
+                    'practice_count': new_practice}
+        return None
     except Exception as e:
         log_error(f"increment_usage error: {e}")
-        return 0
+        return None
+
+def increment_usage(user_id: int) -> int:
+    full = increment_usage_full(user_id)
+    return full['usage_count'] if full else 0
 
 def reset_daily_usage() -> None:
     try:
@@ -2499,11 +2509,12 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         # pre-warm the MCQ-cache lookup in background, so the button
         # click + claim-download skip download/cache DB query entirely.
         try:
-            queue_state.note_prefetch_image(
-                file_unique_id,
-                _ingest_shrink(image_bytes) if len(image_bytes) > 1_500_000
-                else image_bytes)
-            asyncio.create_task(_prewarm_mcq_cache(file_unique_id))
+            _prefetch_bytes = (_ingest_shrink(image_bytes)
+                               if len(image_bytes) > 1_500_000
+                               else image_bytes)
+            queue_state.note_prefetch_image(file_unique_id, _prefetch_bytes)
+            asyncio.create_task(
+                _prewarm_mcq_cache(file_unique_id, _prefetch_bytes))
         except Exception:
             pass
         try:
@@ -2841,25 +2852,33 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
     """Old API-era live progress: caption of the photo message edits every
     ~1.5s (live_progress_task, ETA 12) until Muse delivers the final
     caption (queue row done/failed). Student sees exactly the old sequence;
-    queue info stays internal/group-only."""
+    queue info stays internal/group-only.
+
+    Speed (2026-12-18): registered in queue_state so deliver's
+    progress-stop call cancels+awaits this task (no 2.5s race sleep);
+    edit guard is the in-memory stopped flag, DB status is only a 5s
+    fallback (was: DB query every 1.5s edit + every 2s loop, ~40/req)."""
+    queue_state.register_progress(qid, asyncio.current_task())
     async def _edit_cap(t):
-        # Race guard (2026-12-18 bug): deliver marks the row done BEFORE
-        # its final caption+keyboard edit. Never progress-edit after that,
-        # or this edit overwrites the final caption and strips the
-        # inline keyboard (edit_caption without reply_markup).
-        if await _db(_queue_status, qid) in ('done', 'failed'):
+        # Race guard (2026-12-18 bug): never progress-edit after deliver
+        # stops us, or this edit overwrites the final caption and strips
+        # the inline keyboard (edit_caption without reply_markup).
+        if queue_state.progress_stopped(qid):
             return
         await message.edit_caption(caption=t)
     prog = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
     try:
-        for i in range(900):  # max ~30 min
-            await asyncio.sleep(2)
+        for i in range(360):  # max ~30 min at 5s fallback checks
+            await asyncio.sleep(5)
+            if queue_state.progress_stopped(qid):
+                break
             status = await _db(_queue_status, qid)
             if status != 'pending':
                 # Claimed/done/failed: drop from in-memory pending count so
                 # the 5s poll stops waking Muse for this row.
                 queue_state.note_left_pending(qid)
             if status in ('done', 'failed'):
+                queue_state.mark_progress_stopped(qid)
                 break
     except asyncio.CancelledError:
         pass
@@ -2869,6 +2888,7 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
             await prog
         except Exception:
             pass
+        queue_state.unregister_progress(qid)
 
 
 def _mcq_cache_lookup(file_unique_id: str, prompt_type: str):
@@ -2905,11 +2925,33 @@ def _mcq_cache_lookup_all(file_unique_id: str) -> dict:
     return out
 
 
-async def _prewarm_mcq_cache(file_unique_id: str) -> None:
-    """Background on image receive: click path then needs no cache query."""
+def _mcq_cache_fp_index() -> list:
+    """Recent cache fingerprints for near-duplicate matching (background
+    pre-warm only; capped so the query stays light as cache grows —
+    older pages remain exact-match only)."""
     try:
-        cache = await _db(_mcq_cache_lookup_all, file_unique_id)
+        r = (get_supabase().table('atlasbot_mcq_cache')
+             .select('file_unique_id,prompt_type,phash')
+             .not_.is_('phash', 'null')
+             .order('created_at', desc=True).limit(60).execute())
+        return r.data or []
+    except Exception as e:
+        log_error(f"mcq cache fp index failed: {e}")
+        return []
+
+async def _prewarm_mcq_cache(file_unique_id: str, image_bytes: bytes = None) -> None:
+    """Background on image receive: click path then needs no cache query.
+    Also computes this page's fingerprint + fetches the cache fingerprint
+    index for near-duplicate matching. NOTE: this is cache lookup only —
+    no MCQ generation happens before the student picks a type."""
+    try:
+        cache, fp_index, fp_vec = await asyncio.gather(
+            _db(_mcq_cache_lookup_all, file_unique_id),
+            _db(_mcq_cache_fp_index),
+            _db(page_fp.fingerprint, image_bytes) if image_bytes
+            else asyncio.sleep(0, result=None))
         queue_state.note_prefetch_cache(file_unique_id, cache)
+        queue_state.note_prefetch_fp(file_unique_id, fp_vec, fp_index)
     except Exception:
         pass
 
@@ -2988,6 +3030,30 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
             query, context, user, prompt_type, type_label, file_id,
             cached, started):
         return
+    # Near-duplicate cache (2026-12-18): exact file miss but same page
+    # re-sent with same framing (recompressed/resized) -> instant cached
+    # delivery. Strict threshold + ambiguity guard in page_fp; a miss or
+    # any doubt falls through to the normal queue. Kill switch:
+    # PHASH_CACHE_ENABLED=0.
+    if os.getenv('PHASH_CACHE_ENABLED', '1') != '0':
+        try:
+            fp_vec, fp_index = queue_state.get_prefetch_fp(unique_id)
+            match = page_fp.best_match(
+                fp_vec,
+                [(r['file_unique_id'], r.get('phash')) for r in fp_index
+                 if r.get('prompt_type') == prompt_type
+                 and r.get('file_unique_id') != unique_id])
+            if match:
+                matched_uid, dist = match
+                near = await _db(_mcq_cache_lookup, matched_uid, prompt_type)
+                if near and await _deliver_cached_mcqs(
+                        query, context, user, prompt_type, type_label,
+                        file_id, near, started):
+                    log(f"⚡ Near-duplicate cache hit ({prompt_type}) "
+                        f"dist={dist:.4f} user={user.id}")
+                    return
+        except Exception as e:
+            log_error(f"near-duplicate cache check failed: {e}")
     try:
         qid, position, is_dup = await _db(
             enqueue_mcq_request, user.id, query.message.chat_id,
@@ -3006,8 +3072,14 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
     asyncio.create_task(_queue_progress_task(query.message, qid, type_label))
     if not is_dup:
         async def _post_enqueue():
+            async def _inc_and_stash():
+                # Stash post-increment caption numbers for claim/deliver
+                # (deliver then needs no usage SQL query).
+                usage = await _db(increment_usage_full, user.id)
+                if usage:
+                    queue_state.note_usage(qid, usage)
             await asyncio.gather(
-                _db(increment_usage, user.id),
+                _inc_and_stash(),
                 _notify_queue_group(context, qid, prompt_type, user,
                                     file_id, type_label),
                 return_exceptions=True)

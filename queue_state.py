@@ -157,3 +157,125 @@ def get_prefetch_cache(unique_id):
         if time.monotonic() - entry['ts'] > _PREFETCH_TTL:
             return False, {}
         return True, dict(entry['cache'])
+
+
+# ── Progress-task registry (2026-12-18 speed): deliver calls
+# /api/queue/progress-stop, which cancels the per-request progress task
+# and awaits it, so the final caption edit needs no 2.5s race-guard
+# sleep and progress edits need no per-tick DB status query. Same
+# process/event loop serves bot + exam_server, so tasks live here.
+import asyncio as _asyncio
+
+_progress_tasks = {}   # qid -> asyncio.Task (the _queue_progress_task)
+_progress_stopped = set()
+
+
+def register_progress(qid: int, task) -> None:
+    with _lock:
+        _progress_tasks[int(qid)] = task
+        _progress_stopped.discard(int(qid))
+
+
+def unregister_progress(qid: int) -> None:
+    with _lock:
+        _progress_tasks.pop(int(qid), None)
+        _progress_stopped.discard(int(qid))
+
+
+def mark_progress_stopped(qid: int) -> None:
+    with _lock:
+        _progress_stopped.add(int(qid))
+
+
+def progress_stopped(qid: int) -> bool:
+    with _lock:
+        return int(qid) in _progress_stopped
+
+
+async def stop_progress(qid: int) -> bool:
+    """Mark stopped + cancel + await the progress task. True if a task
+    was registered (its in-flight edit, if any, has settled client-side
+    before this returns, so the final caption edit cannot be overwritten
+    by a later progress tick)."""
+    qid = int(qid)
+    mark_progress_stopped(qid)
+    with _lock:
+        task = _progress_tasks.get(qid)
+    if task is None or task.done():
+        return False
+    task.cancel()
+    try:
+        await _asyncio.wait_for(
+            _asyncio.gather(task, return_exceptions=True), timeout=3)
+    except Exception:
+        pass
+    return True
+
+
+# ── Usage stash (2026-12-18 speed): bot increments usage in background
+# right after enqueue; stash the post-increment caption numbers here so
+# claim-download can include them in the row and deliver needs no SQL
+# query for them. Bounded + TTL; a miss just falls back to deliver's
+# old query, so correctness never depends on this.
+_USAGE_TTL = 3600
+_USAGE_MAX = 64
+_usage_stash = {}  # qid -> (ts, {usage_count, daily_limit, practice_count})
+
+
+def note_usage(qid: int, usage: dict) -> None:
+    if not usage:
+        return
+    now = time.monotonic()
+    with _lock:
+        _usage_stash[int(qid)] = (now, dict(usage))
+        for k in [k for k, (ts, _) in _usage_stash.items()
+                  if now - ts > _USAGE_TTL]:
+            del _usage_stash[k]
+        while len(_usage_stash) > _USAGE_MAX:
+            del _usage_stash[min(_usage_stash,
+                                 key=lambda k: _usage_stash[k][0])]
+
+
+def get_usage(qid: int):
+    with _lock:
+        entry = _usage_stash.get(int(qid))
+        if not entry or time.monotonic() - entry[0] > _USAGE_TTL:
+            return None
+        return dict(entry[1])
+
+
+def force_resync_next() -> None:
+    """Memory pending set disagreed with DB (claim found nothing):
+    make the next empty poll resync from DB instead of trusting memory."""
+    global _initialized
+    with _lock:
+        _initialized = False
+
+
+# ── Page-fingerprint prefetch (2026-12-18): on image receive, background
+# pre-warm also computes this page's fingerprint + fetches the recent
+# cache fingerprint index, so a button click can near-duplicate-match
+# instantly with zero click-path DB queries. Stored in the same bounded
+# prefetch entry as image/cache.
+def note_prefetch_fp(unique_id, fp_vec, fp_index) -> None:
+    """fp_vec: this page's fingerprint (list|None);
+    fp_index: [{file_unique_id, prompt_type, phash}] recent cache rows."""
+    if not unique_id:
+        return
+    now = time.monotonic()
+    with _lock:
+        entry = _prefetch.get(unique_id) or {'image': None, 'cache': None}
+        entry.update(ts=now, fp=fp_vec, fp_index=list(fp_index or []))
+        _prefetch[unique_id] = entry
+        _prefetch_prune(now)
+
+
+def get_prefetch_fp(unique_id):
+    """(fp_vec, fp_index); (None, []) when no pre-warm happened."""
+    if not unique_id:
+        return None, []
+    with _lock:
+        entry = _prefetch.get(unique_id)
+        if not entry or time.monotonic() - entry['ts'] > _PREFETCH_TTL:
+            return None, []
+        return entry.get('fp'), list(entry.get('fp_index') or [])
