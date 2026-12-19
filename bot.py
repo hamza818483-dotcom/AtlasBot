@@ -4479,6 +4479,18 @@ async def _scheduled_restart_task() -> None:
     auto-restarts on process exit, and webhook mode has no in-flight state
     to lose (unlike long-polling)."""
     await asyncio.sleep(12 * 3600)
+    # Never restart mid-request: defer while student queue is non-empty
+    # (2026-12-19 16:43 Render "exited early" mail — self-exit looked like
+    # a crash; queue was empty then, but guard so it can never eat a request).
+    while True:
+        try:
+            pending = queue_state.pending_count()
+        except Exception:
+            pending = 0
+        if pending <= 0:
+            break
+        log(f"🔄 Scheduled restart deferred: {pending} pending request(s)")
+        await asyncio.sleep(600)
     log("🔄 Scheduled restart: exiting cleanly for fresh RAM (Render will auto-restart)")
     os._exit(0)
 
