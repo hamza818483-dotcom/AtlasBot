@@ -4474,10 +4474,12 @@ async def handle_pending_input(update: Update, context: ContextTypes.DEFAULT_TYP
 # ============================================================
 
 async def _scheduled_restart_task() -> None:
-    """v-RAM-fix: clean self-exit every 12h so Render restarts the process
-    fresh, fully resetting RAM regardless of any leak. Safe because Render
-    auto-restarts on process exit, and webhook mode has no in-flight state
-    to lose (unlike long-polling)."""
+    """Disabled 2026-12-20: the 12h self-exit showed up as unexplained
+    downtime (HTTP 520 while Render restarted) even with no load. Memory
+    cleanup + RAM guard below handle real pressure; no clock restart."""
+    log("Scheduled restart disabled: bot stays up, RAM guard only")
+    while True:
+        await asyncio.sleep(86400)
     await asyncio.sleep(12 * 3600)
     # Never restart mid-request: defer while student queue is non-empty
     # (2026-12-19 16:43 Render "exited early" mail — self-exit looked like
@@ -4535,15 +4537,27 @@ async def _ram_guard_task() -> None:
         return
     proc = psutil.Process(os.getpid())
     limit_mb = 512
-    threshold_mb = int(limit_mb * 0.85)
+    threshold_mb = int(limit_mb * 0.92)
     await asyncio.sleep(60)
     while True:
         try:
             rss_mb = proc.memory_info().rss / (1024 * 1024)
             if rss_mb >= threshold_mb:
-                log(f"⚠️ [RAMGuard] RSS {rss_mb:.0f}MB >= {threshold_mb}MB threshold -> self-restart")
-                await asyncio.sleep(1)
-                os._exit(0)
+                # Try to recover without downtime first; restart only if
+                # still high after gc and no student queue is pending.
+                import gc
+                gc.collect()
+                await asyncio.sleep(5)
+                rss_mb = proc.memory_info().rss / (1024 * 1024)
+                try:
+                    pending = queue_state.pending_count()
+                except Exception:
+                    pending = 0
+                if rss_mb >= threshold_mb and pending <= 0:
+                    log(f"⚠️ [RAMGuard] RSS {rss_mb:.0f}MB >= {threshold_mb}MB after gc -> self-restart")
+                    await asyncio.sleep(1)
+                    os._exit(0)
+                log(f"[RAMGuard] RSS {rss_mb:.0f}MB high but recovered/pending={pending}, staying up")
         except Exception as e:
             log_error(f"[RAMGuard] check failed: {e}")
         await asyncio.sleep(60)
