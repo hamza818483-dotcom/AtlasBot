@@ -520,6 +520,11 @@ def _queue_agent(key: str):
     env_key2 = os.getenv("QUEUE_KEY_2", "").strip()
     if env_key2 and hmac.compare_digest(key, env_key2):
         return "Muse-02"
+    # Muse-03..10 (mass-agent pool 2026-12-21): env-only keys, first-grab same rule.
+    for n in range(3, 11):
+        env_key_n = os.getenv(f"QUEUE_KEY_{n}", "").strip()
+        if env_key_n and hmac.compare_digest(key, env_key_n):
+            return f"Muse-{n:02d}"
     digest = hashlib.sha256(key.encode()).hexdigest()
     if not env_key and hmac.compare_digest(digest, _QUEUE_CLAIM_KEY_SHA256):
         return "Muse-01"
