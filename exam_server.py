@@ -531,7 +531,7 @@ def _queue_key_ok(key: str) -> bool:
 
 def _rr_assigned(row, agent, now=None):
     """Round-robin serial assignment (2026-12-18, user request): odd queue
-    ids -> Muse-01, even ids -> Muse-02. Fallback: pending >12s may be
+    ids -> Muse-01, even ids -> Muse-02. Fallback: pending >5s may be
     claimed by either agent (assigned agent down = no fail, no wait)."""
     try:
         assigned = "Muse-01" if int(row.get('id') or 0) % 2 == 1 else "Muse-02"
@@ -543,14 +543,14 @@ def _rr_assigned(row, agent, now=None):
         created = datetime.fromisoformat(
             str(row.get('created_at')).replace('Z', '+00:00'))
         age = ((now or datetime.now(timezone.utc)) - created).total_seconds()
-        return age > 12
+        return age > 5
     except Exception:
         return False
 
 
 def _claim_one_queue_row(agent="Muse-01"):
     """Atomically claim oldest pending row assigned to this agent
-    (round-robin by queue id, 12s fallback). Returns (row, reserved):
+    (round-robin by queue id, 5s fallback: whoever grabs first works). Returns (row, reserved):
     reserved=True = pending exists but is the other agent's turn."""
     client = get_supabase()
     r = (client.table('atlasbot_queue').select('*')
@@ -673,7 +673,7 @@ async def queue_claim_download(request: Request):
         row, reserved = await _db(_claim_one_queue_row, agent)
         if not row:
             if reserved and not rows and time.monotonic() < deadline:
-                # Other agent's turn; long-poll until fallback (12s) or a
+                # Other agent's turn; long-poll until fallback (5s) or a
                 # new request for this agent arrives.
                 await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
                 continue
