@@ -5240,13 +5240,11 @@ async def setup_bot() -> None:
     asyncio.create_task(_supervised(keepalive_task, "keepalive_task"))
     asyncio.create_task(_supervised(_memory_cleanup_task, "_memory_cleanup_task"))
 
-    asyncio.create_task(_supervised(_scheduled_restart_task, "_scheduled_restart_task"))
     asyncio.create_task(_supervised(watchdog_task, "watchdog_task"))
     asyncio.create_task(_supervised(watchdog2_task, "watchdog2_task"))
     # cross_bot_watchdog_task disabled — cross-bot alerts not needed
     # asyncio.create_task(_supervised(cross_bot_watchdog_task, "cross_bot_watchdog_task"))
     asyncio.create_task(_supervised(checkin_scheduler, "checkin_scheduler"))
-    asyncio.create_task(_supervised(_ram_guard_task, "_ram_guard_task"))
     log("✅ Bot setup complete!")
 
 # ============================================================
