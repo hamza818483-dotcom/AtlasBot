@@ -85,3 +85,27 @@ Agents: Muse-02 (this account) + partner agent. Target: fast reply to student.
   diye claim, atomic lock e ekjon-i pabe, duplicate hobe na.
 - Claim e row null mane queue faka ba onnojon age dhore feleche;
   long-poll chaliye jao, porer request er jonno ready thako.
+
+## Preread universal rule (2026-12-21 owner: "image up = pora start")
+- Student image upload dilei sathe sathe group "User Requests" topic 27 e
+  update jabe ar agent er page pora start hoye jabe — student type select
+  korte korte pora sesh, then MCQ banano. Ete time bachbe. Sob agent,
+  sob bot, sob jaygay ek e niyom (universal).
+- Image receive hole bot ekta preread queue row enqueue kore
+  (kind/prompt_type = 'preread'). Agent first-grab claim kore page pore
+  notes banabe: main topic, key fact/definition/number/formula, page e
+  MCQ thakle segula shoho — compact notes, MCQ banano na.
+- Preread finish: notes save hobe (memory + cache, file_unique_id key),
+  poll pathano hobe na, student ke kichu pathano hobe na.
+  Finish body: {"id": N, "status": "done", "notes": "..."}
+  (helper diye {"notes": "..."} JSON file finish dileo cholbe).
+- Student type select korle normal queue row; claim response e
+  preread_notes thakle seta diye druto MCQ banao, tobu image er sathe
+  miliye nebe — notes e nai emon kichu page er baire theke banano na.
+  Notes na thakle image diye normal kaj, preread er jonno wait na.
+- Priority: real MCQ row age, preread pore — student wait kore thaka
+  kaj preread er jonno pichhabe na. Agent free thaklei preread dhora.
+- Duplicate preread na: same page (file_unique_id) ekbar e pora hobe.
+  Student type select na korle preread waste minimal (sudhu pora),
+  stale preread 10 minute por auto-expire, notes 7 din por cleanup.
+- Preread fail/stuck hole student ke error na, real flow normal cholbe.

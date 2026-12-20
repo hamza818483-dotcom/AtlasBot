@@ -2518,6 +2518,16 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 _prewarm_mcq_cache(file_unique_id, _prefetch_bytes))
         except Exception:
             pass
+        # Preread (2026-12-21): image up = pora start. Background e
+        # preread row + group topic update; student type select korte
+        # korte agent er pora sesh. PDF hole na (file_id pdf, page image
+        # na) — real flow ager motoi.
+        if not (update.message.document
+                and (update.message.document.mime_type or "")
+                .startswith("application/pdf")):
+            asyncio.create_task(_start_preread(
+                context, update.effective_user, update.effective_chat.id,
+                file_id, file_unique_id))
         try:
             await instant_msg.delete()
         except Exception:
@@ -2814,6 +2824,94 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
     qid = ins.data[0]['id']
     queue_state.note_enqueued(qid)
     return qid, 1, False
+
+
+# ── Preread (2026-12-21 owner universal rule: image up = pora start) ──
+# Student image dilei, type select er AGEI, ekta preread queue row jay.
+# Agent first-grab claim kore page pore notes save kore (poll na, student
+# ke kichu na). Type select hole real row er claim e notes include hoy,
+# MCQ banano druto hoy. Notes na thakle normal flow, wait kokhono na.
+# Kill switch: PREREAD_ENABLED=0. Usage count bare na.
+def enqueue_preread_request(user_id: int, chat_id: int, username: str,
+                            first_name: str, file_id: str,
+                            file_unique_id: str) -> Optional[int]:
+    """Insert preread row unless notes/active preread already exists for
+    this page (file_unique_id). Returns queue id or None (skip)."""
+    if not file_unique_id:
+        return None
+    if queue_state.note_preread_seen(file_unique_id):
+        return None  # same page preread recently (memory guard)
+    client = get_supabase()
+    # Notes already saved for this page -> pora hoye geche, abar na.
+    try:
+        r = (client.table('atlasbot_mcq_cache').select('file_unique_id')
+             .eq('file_unique_id', file_unique_id)
+             .eq('prompt_type', 'preread').limit(1).execute())
+        if r.data:
+            return None
+    except Exception:
+        pass
+    # Active preread row for same page (onno student holeo) -> duplicate na.
+    try:
+        r = (client.table('atlasbot_queue').select('id')
+             .eq('file_unique_id', file_unique_id)
+             .eq('prompt_type', 'preread')
+             .in_('status', ['pending', 'working'])
+             .limit(1).execute())
+        if r.data:
+            return None
+    except Exception:
+        pass
+    try:
+        ins = client.table('atlasbot_queue').insert({
+            'user_id': user_id, 'chat_id': chat_id, 'username': username,
+            'first_name': first_name, 'kind': 'preread', 'file_id': file_id,
+            'prompt_type': 'preread', 'status': 'pending',
+            'message_id': None, 'file_unique_id': file_unique_id,
+        }).execute()
+    except Exception as e:
+        log_error(f"preread enqueue failed: {e}")
+        return None
+    qid = ins.data[0]['id']
+    queue_state.note_enqueued(qid)
+    return qid
+
+
+async def _start_preread(context, user, chat_id: int, file_id: str,
+                         file_unique_id: str) -> None:
+    """Background, image receive er sathe sathei: preread row + group
+    topic 27 e photo update (pora start). Student er button flow te
+    kono delay na, student ke kichu pathano hoy na."""
+    if os.getenv('PREREAD_ENABLED', '1') == '0':
+        return
+    try:
+        qid = await _db(enqueue_preread_request, user.id, chat_id,
+                        user.username or '', user.first_name or '',
+                        file_id, file_unique_id)
+        if not qid:
+            return
+        log(f"📖 Preread Queue #{qid} enqueued user={user.id}")
+        who = user.first_name or 'Student'
+        if user.username:
+            who += f" (@{user.username})"
+        caption = (f"📖 Image এসেছে — পড়া শুরু (Preread Queue #{qid})\n"
+                   f"👤 {who}\n"
+                   f"⏳ Type select করার আগেই page পড়া হচ্ছে")
+        kwargs = {}
+        if QUEUE_TOPIC_ID:
+            kwargs['message_thread_id'] = QUEUE_TOPIC_ID
+        try:
+            await context.bot.send_photo(chat_id=QUEUE_GROUP_ID,
+                                         photo=file_id, caption=caption,
+                                         **kwargs)
+        except Exception:
+            try:
+                await context.bot.send_message(chat_id=QUEUE_GROUP_ID,
+                                               text=caption, **kwargs)
+            except Exception as e:
+                log_error(f"preread group notify failed: {e}")
+    except Exception as e:
+        log_error(f"preread start failed: {e}")
 
 
 async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id: str,

@@ -51,6 +51,8 @@ PROMPT_DISPLAY_NAMES = {
     "prompt_2": "✅ সত্য-মিথ্যার প্রশ্ন",
     "prompt_3": "🔥 কঠিন প্রশ্ন",
     "prompt_mixed": "🎲 Mixed",
+    "preread": "📖 Page পড়া (Preread)",
+    "qbm_extract": "📄 শুধুমাত্র পেইজের MCQ",
 }
 
 try:
@@ -546,17 +548,53 @@ def _rr_assigned(row, agent, now=None):
         return False
 
 
+PREREAD_PROMPT_TYPE = 'preread'
+PREREAD_PENDING_TTL = 600  # 10 min: er por preread stale, claim na
+
+
+def _is_preread(row) -> bool:
+    return (row.get('prompt_type') == PREREAD_PROMPT_TYPE
+            or row.get('kind') == 'preread')
+
+
+def _row_age_secs(row):
+    try:
+        created = datetime.fromisoformat(
+            str(row.get('created_at')).replace('Z', '+00:00'))
+        return (datetime.now(timezone.utc) - created).total_seconds()
+    except Exception:
+        return None
+
+
 def _claim_one_queue_row(agent="Muse-01"):
-    """Atomically claim oldest pending row assigned to this agent
-    (round-robin by queue id, 5s fallback: whoever grabs first works). Returns (row, reserved):
-    reserved=True = pending exists but is the other agent's turn."""
+    """Atomically claim one pending row, first-grab. Real MCQ rows age,
+    preread row pore (2026-12-21): student wait kore thaka kaj kokhono
+    preread er jonno pichhabe na; agent free thaklei preread dhora pore.
+    Stale preread (>10 min pending) claim na kore failed mark kore dey
+    (student ke kichu pathano hoy na). Returns (row, reserved)."""
     client = get_supabase()
     r = (client.table('atlasbot_queue').select('*')
-         .eq('status', 'pending').order('id').limit(8).execute())
+         .eq('status', 'pending').order('id').limit(12).execute())
     if not r.data:
         return None, False
+    # Real rows first (id order), preread last (id order).
+    ordered = sorted(r.data, key=lambda row: (_is_preread(row), row['id']))
     reserved = False
-    for row in r.data:
+    for row in ordered:
+        if _is_preread(row):
+            age = _row_age_secs(row)
+            if age is not None and age > PREREAD_PENDING_TTL:
+                try:
+                    client.table('atlasbot_queue').update({
+                        'status': 'failed',
+                        'done_at': datetime.now(timezone.utc).isoformat(),
+                        'error': 'preread expired'}).eq(
+                        'id', row['id']).eq('status', 'pending').execute()
+                    import queue_state as _qs
+                    _qs.note_left_pending(row['id'])
+                except Exception:
+                    pass
+                continue
         if not _rr_assigned(row, agent):
             reserved = True
             continue
@@ -568,6 +606,33 @@ def _claim_one_queue_row(agent="Muse-01"):
         if u.data:
             return u.data[0], False
     return None, reserved
+
+
+def _preread_notes_for(file_unique_id):
+    """Saved preread notes for a page: memory stash first (zero DB),
+    else atlasbot_mcq_cache prompt_type='preread'. None = notes nai,
+    real row image diye normal kaj korbe (wait na)."""
+    if not file_unique_id:
+        return None
+    try:
+        import queue_state as _qs
+        notes = _qs.get_preread_notes(file_unique_id)
+        if notes:
+            return notes
+    except Exception:
+        pass
+    try:
+        r = (get_supabase().table('atlasbot_mcq_cache').select('mcqs')
+             .eq('file_unique_id', file_unique_id)
+             .eq('prompt_type', PREREAD_PROMPT_TYPE).limit(1).execute())
+        if r.data:
+            raw = r.data[0]['mcqs']
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(data, dict) and data.get('notes'):
+                return str(data['notes'])
+    except Exception as e:
+        print(f"preread notes lookup failed: {e}")
+    return None
 
 
 def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) -> bytes:
@@ -710,17 +775,32 @@ async def queue_claim_download(request: Request):
         if row.get('username'):
             _who += f" (@{row['username']})"
         _retry = int(row.get('retry_count') or 0)
-        asyncio.create_task(_queue_group_notify(
-            f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
-            f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
-            f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
+        if _is_preread(row):
+            asyncio.create_task(_queue_group_notify(
+                f"📖 {agent} Preread Queue #{row['id']} নিলাম — page পড়ছি\n"
+                f"👤 {_who}"))
+        else:
+            asyncio.create_task(_queue_group_notify(
+                f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
+                f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
+                f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
     images = await asyncio.gather(*[_claim_image_b64(r) for r in rows])
+    # Preread notes (2026-12-21): real row er sathe age pora notes diye
+    # dao, MCQ banano druto hobe. Notes na thakle None — agent image
+    # diye normal kaj korbe, wait na. Preread row nije notes pay na.
+    notes_list = await asyncio.gather(*[
+        _db(_preread_notes_for, r.get('file_unique_id'))
+        if not _is_preread(r) else asyncio.sleep(0, result=None)
+        for r in rows])
     keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
             'file_id', 'file_unique_id', 'prompt_type', 'message_id',
             'created_at', 'claimed_at', 'retry_count')
     out_rows = []
-    for row, (image_b64, prefetched) in zip(rows, images):
+    for row, (image_b64, prefetched), preread_notes in zip(
+            rows, images, notes_list):
         out = {k: row.get(k) for k in keep}
+        out['is_preread'] = _is_preread(row)
+        out['preread_notes'] = preread_notes
         # Caption usage numbers stashed by bot at enqueue (speed: deliver
         # needs no usage SQL query; absent -> deliver falls back).
         usage = queue_state.get_usage(row['id'])
@@ -775,6 +855,19 @@ def _recover_stuck_rows():
          .order('id').limit(10).execute())
     requeued, failed = [], []
     for row in (r.data or []):
+        if _is_preread(row):
+            # Preread optional: stuck hole chupchap failed, requeue na,
+            # student ke error caption na (real flow normal cholbe).
+            try:
+                client.table('atlasbot_queue').update({
+                    'status': 'failed',
+                    'done_at': datetime.now(timezone.utc).isoformat(),
+                    'error': 'preread stuck'}).eq(
+                    'id', row['id']).eq('status', 'working').eq(
+                    'claimed_at', row['claimed_at']).execute()
+            except Exception:
+                pass
+            continue
         retries = int(row.get('retry_count') or 0)
         if retries >= 3:
             u = (client.table('atlasbot_queue')
@@ -794,6 +887,15 @@ def _recover_stuck_rows():
                  .eq('claimed_at', row['claimed_at']).execute())
             if u.data:
                 requeued.append(u.data[0])
+    # Preread notes cleanup (best effort): 7 din er purono notes muche
+    # dao, cache table boro hobe na. created_at na thakle chupchap skip.
+    try:
+        cutoff_old = (now - timedelta(days=7)).isoformat()
+        client.table('atlasbot_mcq_cache').delete().eq(
+            'prompt_type', PREREAD_PROMPT_TYPE).lt(
+            'created_at', cutoff_old).execute()
+    except Exception:
+        pass
     return requeued, failed
 
 async def _recover_notify(requeued, failed, agent="Muse-01"):
@@ -1035,6 +1137,12 @@ async def queue_finish(request: Request):
             return JSONResponse({"error": "row no longer working"}, status_code=409)
         import queue_state as _qs2
         await _qs2.stop_progress(int(qid))
+        if _is_preread(row):
+            asyncio.create_task(_queue_group_notify(
+                f"📖 {agent} Preread Queue #{qid} fail — notes holo na, "
+                f"real request normal flow te cholbe।"))
+            return {"ok": True, "id": qid, "status": "failed",
+                    "agent": agent, "preread": True}
         if row.get('message_id'):
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
@@ -1051,6 +1159,55 @@ async def queue_finish(request: Request):
         asyncio.create_task(_queue_group_notify(
             f"❌ {agent} Queue #{qid} failed — student-কে error দেওয়া হয়েছে।"))
         return {"ok": True, "id": qid, "status": "failed", "agent": agent}
+
+    if _is_preread(row):
+        # Preread finish (2026-12-21): notes save, poll na, student ke
+        # kichu na. Notes body.notes, ba helper-compat body.mcqs =
+        # {"notes": "..."} / plain string.
+        notes = body.get('notes')
+        if not notes:
+            raw = body.get('mcqs')
+            if isinstance(raw, dict):
+                notes = raw.get('notes')
+            elif isinstance(raw, str):
+                notes = raw
+        notes = str(notes or '').strip()[:12000]
+        if not notes:
+            return JSONResponse({"error": "preread notes required"},
+                                status_code=400)
+
+        def _save_preread():
+            u = (get_supabase().table('atlasbot_queue')
+                 .update({'status': 'done',
+                          'done_at': datetime.now(timezone.utc).isoformat()})
+                 .eq('id', qid).eq('status', 'working').execute())
+            if not u.data:
+                return False
+            if row.get('file_unique_id'):
+                try:
+                    get_supabase().table('atlasbot_mcq_cache').upsert({
+                        'file_unique_id': row['file_unique_id'],
+                        'prompt_type': PREREAD_PROMPT_TYPE,
+                        'mcqs': json.dumps({'notes': notes},
+                                           ensure_ascii=False),
+                    }, on_conflict='file_unique_id,prompt_type').execute()
+                except Exception as e:
+                    print(f"preread notes cache save failed q{qid}: {e}")
+            return True
+
+        if not await _db(_save_preread):
+            return JSONResponse({"error": "row no longer working"},
+                                status_code=409)
+        try:
+            import queue_state as _qs4
+            _qs4.note_preread_notes(row.get('file_unique_id'), notes)
+        except Exception:
+            pass
+        asyncio.create_task(_queue_group_notify(
+            f"📖✅ {agent} Preread Queue #{qid} done — page pora sesh, "
+            f"notes ready\n👤 {row.get('first_name') or 'Student'}"))
+        return {"ok": True, "id": qid, "status": "done", "agent": agent,
+                "preread": True, "notes_chars": len(notes)}
 
     try:
         mcqs = _finish_clean_mcqs(body.get('mcqs'))

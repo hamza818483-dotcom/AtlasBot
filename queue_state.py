@@ -373,3 +373,60 @@ def recent_upload_count() -> int:
     with _lock:
         return sum(1 for ts in _recent_uploads.values()
                    if now - ts <= _RECENT_UPLOAD_WINDOW)
+
+
+# ── Preread notes (2026-12-21 owner rule: image up = pora start) ──
+# Student image dilei ekta preread queue row jay; agent type-select er
+# agei page pore notes banay. Notes ekhane memory te stash (claim e zero
+# DB) + atlasbot_mcq_cache e prompt_type='preread' hishebe save hoy
+# (restart er por o thake). Bounded + TTL; miss hole real row image
+# diyei normal kaj kore, wait kokhono na.
+_PREREAD_TTL = 7200  # 2h: type select sadharonoto minute er moddhe
+_PREREAD_MAX = 32
+_preread_notes = {}  # unique_id -> (ts, notes str)
+_preread_seen = {}   # unique_id -> ts (duplicate preread guard, memory)
+
+
+def note_preread_notes(unique_id, notes) -> None:
+    if not unique_id or not notes:
+        return
+    now = time.monotonic()
+    with _lock:
+        _preread_notes[str(unique_id)] = (now, str(notes))
+        _preread_seen[str(unique_id)] = now
+        for store in (_preread_notes, _preread_seen):
+            for k in [k for k, v in store.items()
+                      if now - (v[0] if isinstance(v, tuple) else v)
+                      > _PREREAD_TTL]:
+                del store[k]
+            while len(store) > _PREREAD_MAX:
+                del store[min(store, key=lambda k: (
+                    store[k][0] if isinstance(store[k], tuple)
+                    else store[k]))]
+
+
+def get_preread_notes(unique_id):
+    if not unique_id:
+        return None
+    with _lock:
+        entry = _preread_notes.get(str(unique_id))
+        if not entry or time.monotonic() - entry[0] > _PREREAD_TTL:
+            return None
+        return entry[1]
+
+
+def note_preread_seen(unique_id) -> bool:
+    """True if this page already got a preread recently (skip duplicate);
+    otherwise mark seen and return False."""
+    if not unique_id:
+        return True
+    now = time.monotonic()
+    with _lock:
+        ts = _preread_seen.get(str(unique_id))
+        if ts and now - ts <= _PREREAD_TTL:
+            return True
+        _preread_seen[str(unique_id)] = now
+        for k in [k for k, t in _preread_seen.items()
+                  if now - t > _PREREAD_TTL]:
+            del _preread_seen[k]
+        return False
