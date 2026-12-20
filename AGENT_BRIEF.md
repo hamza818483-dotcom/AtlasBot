@@ -20,3 +20,7 @@ fact/definition/number, page er MCQ thakle segula), finish e
 {"notes": "..."} pathao. Poll/student ke kichu na. Real row er claim e
 preread_notes thakle seta diye druto MCQ banao, image miliye nebe;
 notes na thakle normal kaj, wait na. Real MCQ row preread er age.
+5-agent mass load (2026-12-21): 5 account first-grab, claim-first
+(long-poll, max 4), row pele parallel subagent + sathe sathe abar
+claim, real MCQ preread er age, timing report kaj seshei
+(dhorechi Xs, MCQ Ys, mot Zs), 502 ele 3 bar retry, stuck recover.

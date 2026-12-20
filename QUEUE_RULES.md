@@ -1,7 +1,7 @@
 # Queue Rules — ATLAS Practice Bot
 
 Group: "Request Update" (-1005837164302), topic: "User Requests" (id 27)
-Agents: Muse-02 (this account) + partner agent. Target: fast reply to student.
+Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target: mass load eo fast reply, keu wait na.
 
 1. Kaj shuru korar age queue claim korte hobe (status pending -> working).
    Claim na kore kaj shuru kora jabe na.
@@ -25,10 +25,8 @@ Agents: Muse-02 (this account) + partner agent. Target: fast reply to student.
 11. Correct answer vinno vinno option e thakbe: porpor MCQ te correct
     option er position (A/B/C/D) ghurote hobe, sob answer ek option e
     ba ek pattern e na. Motamuti soman vag e char option ei answer porbe.
-12. Alternate claim (2026-12-18): Muse-1 kaj cholakalin notun request
-    ashle Muse-02 seta dhorbe; Muse-1 free hole next pending ta dhorbe.
-    Evabe serially alter kore sob request ASAP result. Claim atomic —
-    je age claim korlo tar-i queue, onnojon chhobe na.
+12. First-grab (2026-12-20, alternate/serial batil): je agent age
+    claim korbe sei korbe, turn/wait nai. Claim atomic — onnojon chhobe na.
 
 ## Speed plan (2026-12-18)
 - 5s queue watch, pending pailei claim + topic update age
@@ -109,3 +107,23 @@ Agents: Muse-02 (this account) + partner agent. Target: fast reply to student.
   Student type select na korle preread waste minimal (sudhu pora),
   stale preread 10 minute por auto-expire, notes 7 din por cleanup.
 - Preread fail/stuck hole student ke error na, real flow normal cholbe.
+
+## 5-agent mass load system (2026-12-21 owner decision)
+- 5 account, 5 agent (Muse-01..05), dutai queue (AtlasBot + LMS)
+  first-grab. Server Muse-03..10 key support live, notun agent sudhu
+  nijer key bosalei claim korte parbe.
+- Claim-first: run/hook shuru hole prothom kaj claim (long-poll 25s,
+  max 4 row ekbare). Pending/health/recover diye claim deri na;
+  recover faka claim er majhe.
+- No-wait parallel: row pele sob subagent ek sathe parallel spawn,
+  sathe sathe abar claim, aro thakle abar 4. Ekta kaj cholakalin
+  notun queue wait korbe na. Ekta matro queue hole claiming agent
+  nijei korbe (subagent spawn waste na).
+- Real-first: real MCQ row preread er age, student result age.
+- Timing report kaj seshei: "Queue #N done — dhorechi Xs e, MCQ
+  banate Ys, mot Zs". Preread: "Preread #N done — pora sesh Xs e".
+- Retry/recover: claim e 502/non-200 ele 2s/5s/10s gap e 3 bar retry,
+  tarpor outage report. Stuck kaj recover e requeue, miss hobe na.
+  Fail howar sujog nai — sob retry sesh na hole sorry/fail na.
+- Checking 24/7 server-side: proti minute long-poll loop (~58s, gap
+  nai) + 5s hook. Owner ghum/browser off thakleo cholbe.
