@@ -533,12 +533,10 @@ def _rr_assigned(row, agent, now=None):
     """Round-robin serial assignment (2026-12-18, user request): odd queue
     ids -> Muse-01, even ids -> Muse-02. Fallback: pending >5s may be
     claimed by either agent (assigned agent down = no fail, no wait)."""
-    try:
-        assigned = "Muse-01" if int(row.get('id') or 0) % 2 == 1 else "Muse-02"
-    except Exception:
-        assigned = agent
-    if assigned == agent:
-        return True
+    # First-grab rule (2026-12-20 owner): whoever claims first works.
+    # No odd/even turn; atomic pending->working update prevents duplicates,
+    # and any future Muse agent added with its own key follows same rule.
+    return True
     try:
         created = datetime.fromisoformat(
             str(row.get('created_at')).replace('Z', '+00:00'))
