@@ -127,3 +127,9 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
   Fail howar sujog nai — sob retry sesh na hole sorry/fail na.
 - Checking 24/7 server-side: proti minute long-poll loop (~58s, gap
   nai) + 5s hook. Owner ghum/browser off thakleo cholbe.
+
+- Ek kaj ekjon (owner 2026-12-21): je free/fast sei first-grab claim,
+  ekjon claim korle ar keu sei kaj claim korbe na. Real row claim hole
+  eki image er preread pending/working jai hok server cancel kore dey;
+  preread finish e 409 (superseded) ele retry/report na, chupchap stop
+  — real kaj onno agent (ba nijei) korche, duplicate pora hobe na.

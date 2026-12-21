@@ -24,3 +24,4 @@ notes na thakle normal kaj, wait na. Real MCQ row preread er age.
 (long-poll, max 4), row pele parallel subagent + sathe sathe abar
 claim, real MCQ preread er age, timing report kaj seshei
 (dhorechi Xs, MCQ Ys, mot Zs), 502 ele 3 bar retry, stuck recover.
+Ek kaj ekjon (2026-12-21): je free/fast sei claim; real row claim hole eki image er preread (pending/working) server cancel kore, preread finish e 409 ele retry/report na, stop.

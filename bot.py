@@ -2877,6 +2877,25 @@ def enqueue_preread_request(user_id: int, chat_id: int, username: str,
     return qid
 
 
+def cancel_preread_for(file_unique_id: str, reason: str) -> list:
+    """Ek kaj ekjon (owner 2026-12-21): real kaj/cache delivery hoye gele
+    eki image er preread pending hok ba working hok cancel — 2 jon eki
+    page porbe na. Working preread agent finish e 409 pabe, retry na."""
+    if not file_unique_id:
+        return []
+    try:
+        r = (get_supabase().table('atlasbot_queue').update({
+            'status': 'failed',
+            'done_at': datetime.now(timezone.utc).isoformat(),
+            'error': reason}).eq('file_unique_id', file_unique_id).eq(
+            'prompt_type', 'preread').in_(
+            'status', ['pending', 'working']).execute())
+        return [row['id'] for row in (r.data or [])]
+    except Exception as e:
+        log_error(f"preread cancel failed: {e}")
+        return []
+
+
 async def _start_preread(context, user, chat_id: int, file_id: str,
                          file_unique_id: str) -> None:
     """Background, image receive er sathe sathei: preread row + group
@@ -3065,7 +3084,8 @@ async def _prewarm_mcq_cache(file_unique_id: str, image_bytes: bytes = None) -> 
 
 
 async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
-                               file_id, cached_mcqs, started) -> bool:
+                               file_id, cached_mcqs, started,
+                               unique_id: str = '') -> bool:
     """Cache hit: instant old-style delivery by the bot itself (no queue)."""
     try:
         mcqs = shuffle_mcq_answers(clean_mcq_options(
@@ -3103,6 +3123,23 @@ async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
         except Exception:
             pass
         log(f"⚡ MCQ cache hit ({prompt_type}) user={user.id} quiz={quiz_id}")
+        # Cache diyei MCQ hoye geche — eki image er preread ar dorkar nai,
+        # pending/working jai hok cancel (duplicate pora bondho).
+        if unique_id:
+            async def _cancel_preread_bg():
+                ids = await _db(cancel_preread_for, unique_id,
+                                'preread superseded by cache hit')
+                for _pid in ids or []:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=QUEUE_GROUP_ID,
+                            text=(f"📖🚫 Preread Queue #{_pid} cancel — "
+                                  f"cache hit e MCQ instant deowa hoyeche, "
+                                  f"eki page 2 jon porbe na।"),
+                            message_thread_id=QUEUE_TOPIC_ID)
+                    except Exception:
+                        pass
+            asyncio.create_task(_cancel_preread_bg())
         return True
     except Exception as e:
         log_error(f"cached delivery failed, falling back to queue: {e}")
@@ -3136,7 +3173,7 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
             _db(_mcq_cache_lookup, unique_id, prompt_type))
     if cached and await _deliver_cached_mcqs(
             query, context, user, prompt_type, type_label, file_id,
-            cached, started):
+            cached, started, unique_id):
         return
     # Near-duplicate cache (2026-12-18): exact file miss but same page
     # re-sent with same framing (recompressed/resized) -> instant cached
@@ -3146,6 +3183,17 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
     if os.getenv('PHASH_CACHE_ENABLED', '1') != '0':
         try:
             fp_vec, fp_index = queue_state.get_prefetch_fp(unique_id)
+            if fp_vec is None or not fp_index:
+                # Type select khub druto (prewarm sesh hoy nai) — ekhoni
+                # fingerprint baniye check koro. Na hole cache e MCQ thaka
+                # sotteo notun queue hoye duplicate MCQ bane (2026-12-21
+                # Queue #47/#48 case).
+                _img = queue_state.get_prefetch_image(unique_id)
+                if _img and fp_vec is None:
+                    fp_vec = await _db(page_fp.fingerprint, _img)
+                if not fp_index:
+                    fp_index = queue_state.get_fp_index_cache() or \
+                        await _db(_mcq_cache_fp_index)
             match = page_fp.best_match_vecs(
                 fp_vec,
                 [(r['file_unique_id'],
@@ -3158,7 +3206,7 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
                 near = await _db(_mcq_cache_lookup, matched_uid, prompt_type)
                 if near and await _deliver_cached_mcqs(
                         query, context, user, prompt_type, type_label,
-                        file_id, near, started):
+                        file_id, near, started, unique_id):
                     log(f"⚡ Near-duplicate cache hit ({prompt_type}) "
                         f"dist={dist:.4f} user={user.id}")
                     return

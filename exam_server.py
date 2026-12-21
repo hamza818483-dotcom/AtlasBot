@@ -628,18 +628,27 @@ def _claim_one_queue_row(agent="Muse-01"):
                       'claimed_at': now_iso})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
+            claimed = u.data[0]
             if not _is_preread(row) and row.get('file_unique_id'):
+                # Owner rule (2026-12-21): je free/fast sei claim, ek kaj
+                # ekjon. Real row claim hole eki image er preread pending
+                # hok ba already working hok, cancel — 2 jon eki page
+                # porbe na. Working preread agent finish korte gele 409
+                # pabe (superseded), notes save hobe na, retry korbe na.
                 try:
-                    client.table('atlasbot_queue').update({
+                    cx = (client.table('atlasbot_queue').update({
                         'status': 'failed',
                         'done_at': datetime.now(timezone.utc).isoformat(),
                         'error': 'preread superseded by real row'}).eq(
                         'file_unique_id', row['file_unique_id']).eq(
-                        'prompt_type', PREREAD_PROMPT_TYPE).eq(
-                        'status', 'pending').execute()
+                        'prompt_type', PREREAD_PROMPT_TYPE).in_(
+                        'status', ['pending', 'working']).execute())
+                    if cx.data:
+                        claimed['_cancelled_preread_ids'] = [
+                            r['id'] for r in cx.data]
                 except Exception:
                     pass
-            return u.data[0], False
+            return claimed, False
     return None, reserved
 
 
@@ -819,6 +828,11 @@ async def queue_claim_download(request: Request):
                 f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
                 f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
                 f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
+            for _pid in row.get('_cancelled_preread_ids') or []:
+                asyncio.create_task(_queue_group_notify(
+                    f"📖🚫 Preread Queue #{_pid} cancel — real Queue "
+                    f"#{row['id']} ekjon e korche, eki page 2 jon "
+                    f"porbe na।"))
     images = await asyncio.gather(*[_claim_image_b64(r) for r in rows])
     # Preread notes (2026-12-21): real row er sathe age pora notes diye
     # dao, MCQ banano druto hobe. Notes na thakle None — agent image
