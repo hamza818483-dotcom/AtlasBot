@@ -2552,7 +2552,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             keyboard.append([
                 InlineKeyboardButton(clean_names['qbm_extract'], callback_data="genmcq_qbm_extract"),
             ])
-        await update.message.reply_photo(
+        _sent = await update.message.reply_photo(
             photo=image_bytes,
             caption=f"""🌟 স্বাগতম {user['first_name']}..!
 
@@ -2560,6 +2560,8 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode=ParseMode.HTML
         )
+        _remember_image_for_message(context, _sent.message_id,
+                                    file_id, file_unique_id)
     except Exception as e:
         log_error(f"Image handler error: {e}")
         await safe_user_reply(update.message)
@@ -2792,6 +2794,31 @@ async def _get_pending_image_bytes(context) -> Optional[bytes]:
         log_error(f"pending image re-fetch failed: {e}")
         return None
 
+
+
+def _remember_image_for_message(context, message_id, file_id, unique_id):
+    """Ek user por por onek image dile prottek button click jeno nijer
+    image tai pay — pending_image sudhu sesh ta rakhe, seta diye click
+    korle vul page er job hoto (audit 2026-12-22, Queue #50-54)."""
+    try:
+        m = context.user_data.setdefault('image_by_message', {})
+        m[int(message_id)] = (file_id, unique_id)
+        while len(m) > 20:
+            m.pop(next(iter(m)))
+    except Exception:
+        pass
+
+
+def _image_for_message(context, message_id):
+    try:
+        m = context.user_data.get('image_by_message') or {}
+        hit = m.get(int(message_id))
+        if hit:
+            return hit
+    except Exception:
+        pass
+    return (context.user_data.get('pending_image_file_id', ''),
+            context.user_data.get('pending_image_unique_id', ''))
 
 
 # ── Muse queue: enqueue image MCQ request ──
@@ -3216,7 +3243,8 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
     photo caption live-progress, then final caption + mcq_set_keyboard + pin
     (delivered by Muse). No queue wording to the student."""
     user = query.from_user
-    file_id = context.user_data.get('pending_image_file_id', '')
+    file_id, unique_id = _image_for_message(context,
+                                            query.message.message_id)
     if not file_id:
         try:
             await query.answer("⏳ সেশন শেষ হয়ে গেছে — ছবিটি আবার পাঠান", show_alert=True)
@@ -3225,7 +3253,6 @@ async def handle_mcq_generation(query, prompt_type: str, context: ContextTypes.D
         await query.message.reply_text("⏳ সেশন শেষ হয়ে গেছে (expired)।\n📸 অনুগ্রহ করে ছবিটি আবার পাঠান।")
         return
     started = time.time()
-    unique_id = context.user_data.get('pending_image_unique_id', '')
     # Speed: pre-warmed cache (image receive) = no DB query on click;
     # otherwise type label + cache lookup run in parallel, not serial.
     warmed, pre_cache = queue_state.get_prefetch_cache(unique_id)
@@ -3322,7 +3349,7 @@ async def handle_creative_from_pending(query, ctype_short: str, context: Context
     user = query.from_user
     ctype = "knowledge" if ctype_short == "k" else "comprehension"
     label = "🧠 জ্ঞানমূলক" if ctype == "knowledge" else "💡 অনুধাবনমূলক"
-    image_file_id = context.user_data.get('pending_image_file_id', '')
+    image_file_id, _uid = _image_for_message(context, query.message.message_id)
     if not image_file_id:
         try:
             await query.answer("⏳ সেশন শেষ হয়ে গেছে — ছবিটি আবার পাঠান", show_alert=True)

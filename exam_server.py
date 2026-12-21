@@ -620,6 +620,22 @@ def _claim_one_queue_row(agent="Muse-01"):
                                           []).append(o)
         except Exception:
             others_by_file = {}
+    # Preread capacity cap (audit 2026-12-22): speculative pora jeno
+    # sob agent atke real generating wait na koray. Global max 2
+    # reading, ek agent max 1 reading — baki capacity real kajer.
+    reading_working = 0
+    my_reading = 0
+    try:
+        wk = (client.table('atlasbot_queue')
+              .select('id,claimed_by,phase,prompt_type')
+              .eq('status', 'working').execute())
+        for o in (wk.data or []):
+            if o.get('phase') == 'reading' or _is_preread(o):
+                reading_working += 1
+                if o.get('claimed_by') == agent:
+                    my_reading += 1
+    except Exception:
+        pass
     reserved = False
     for row in ordered:
         others = [o for o in others_by_file.get(
@@ -643,6 +659,9 @@ def _claim_one_queue_row(agent="Muse-01"):
             if any(o.get('status') in ('working', 'read_done')
                    or o.get('prompt_type') != PREREAD_PROMPT_TYPE
                    for o in others):
+                reserved = True
+                continue
+            if reading_working >= 2 or my_reading >= 1:
                 reserved = True
                 continue
             age = _row_age_secs(row)

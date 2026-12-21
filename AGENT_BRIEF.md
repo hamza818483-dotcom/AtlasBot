@@ -27,3 +27,4 @@ claim, real MCQ preread er age, timing report kaj seshei
 Ek kaj ekjon (2026-12-21): je free/fast sei claim; real row claim hole eki image er preread (pending/working) server cancel kore, preread finish e 409 ele retry/report na, stop.
 
 Single-job (2026-12-22): ek image ek Queue, reading->generating phase, type select e notun row na. Eki page+type leader ekjon, follower cache broadcast instant. Cache thakle server instant delivery. Agent kaj ager motoi notes/MCQ finish.
+Audit fix 2026-12-22: preread cap global 2 / per-agent 1, notes short (20s target), single row nijei koro subagent na.
