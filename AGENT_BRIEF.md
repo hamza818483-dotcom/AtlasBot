@@ -43,3 +43,6 @@ Priority: real MCQ age sob. Preread subagent e diye claim loop e firo, real ele 
 8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
 
 Leader/follower nai (owner 2026-12-22): sobai sobar kaj alada, cache thakle instant delivery emnitei ashe.
+
+
+OWNER NOTES RULE (2026-12-22): Image pora sesh hole notes 5 min ready thakbe, tarpor notes 24 ghonta joma thakbe. Type select na hole agent free, onno new request claim korte parbe. Type select hole notes diye je free agent age claim korbe sei druto MCQ banabe, reader er jonno wait nai. Hal chere dewa nai.

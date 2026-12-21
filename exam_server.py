@@ -694,7 +694,7 @@ def _claim_one_queue_row(agent="Muse-01"):
                         ).total_seconds()
                 except Exception:
                     _age = 99
-                if _age < 12:
+                if False:  # affinity wait off: notes ready, je free sei claim
                     reserved = True
                     continue
         if not _rr_assigned(row, agent):
@@ -1047,21 +1047,21 @@ def _recover_stuck_rows():
                  .eq('claimed_at', row['claimed_at']).execute())
             if u.data:
                 requeued.append(u.data[0])
-    # Read_done expire: type select na hole 30 min por job sesh,
+    # Read_done expire: type select na hole 5 min por job sesh,
     # notes cache e thake, pore select hole notun job notes pabe.
     try:
         client.table('atlasbot_queue').update({
             'status': 'failed', 'phase': 'failed',
             'done_at': now.isoformat(), 'error': 'read_expired'}).eq(
             'status', 'read_done').lt(
-            'created_at', (now - timedelta(minutes=30)).isoformat()
+            'created_at', (now - timedelta(minutes=5)).isoformat()
             ).execute()
     except Exception:
         pass
-    # Preread notes cleanup (best effort): 30 din er purono notes muche
+    # Preread notes cleanup (best effort): 24 ghontar purono notes muche
     # dao, cache table boro hobe na. created_at na thakle chupchap skip.
     try:
-        cutoff_old = (now - timedelta(days=30)).isoformat()
+        cutoff_old = (now - timedelta(days=1)).isoformat()
         client.table('atlasbot_mcq_cache').delete().eq(
             'prompt_type', PREREAD_PROMPT_TYPE).lt(
             'created_at', cutoff_old).execute()
