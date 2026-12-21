@@ -1193,6 +1193,7 @@ def _finish_mark_done(row, mcqs, save_cache=True):
         threading.Thread(target=_cache_save, daemon=True).start()
     u = (client.table('atlasbot_queue')
          .update({'status': 'done', 'phase': 'done',
+                  'mcq_count': len(mcqs),
                   'done_at': datetime.now(timezone.utc).isoformat()})
          .eq('id', row['id']).eq('status', 'working').execute())
     if not u.data:
@@ -1430,7 +1431,7 @@ async def queue_finish(request: Request):
         def _transition(cur):
             if cur.get('prompt_type') == PREREAD_PROMPT_TYPE:
                 upd = {'status': 'read_done', 'phase': 'read_done',
-                       'claimed_by': None, 'error': None}
+                       'error': None}
                 nxt = 'read_done'
             else:
                 upd = {'status': 'pending', 'phase': 'generating',
