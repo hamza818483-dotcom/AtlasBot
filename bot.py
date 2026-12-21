@@ -2798,24 +2798,78 @@ async def _get_pending_image_bytes(context) -> Optional[bytes]:
 def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: str,
                         file_id: str, prompt_type: str, message_id: int = None,
                         file_unique_id: str = None) -> Tuple[Optional[int], int, bool]:
-    """Insert queue row. Returns (queue_id, position, is_duplicate).
-    Duplicate = same user+file+type pending/working within last 2 minutes."""
-    # Speed: insert-first (partial unique index on active user+file+type
-    # is the duplicate guard) — normal path is ONE DB round-trip instead
-    # of dup-check + insert + ahead-count. Position was log-only (student
-    # never sees queue wording), so it is no longer queried.
+    """Single-job design (owner 2026-12-22): ek image = ekta matro job.
+    Image up hole job ta reading phase e thake; type select hole NOTUN
+    row na baniye oi job tai generating phase e jay (pending hole sathe
+    sathe claimable, reading cholle notes sesh holei claimable, notes
+    ready thakle notes shoho claimable). Duplicate pora/MCQ design
+    diyei bondho. Returns (queue_id, position, is_duplicate)."""
     client = get_supabase()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if file_unique_id:
+        for _attempt in range(3):
+            r = (client.table('atlasbot_queue').select('*')
+                 .eq('user_id', user_id)
+                 .eq('file_unique_id', file_unique_id)
+                 .in_('status', ['pending', 'working', 'read_done'])
+                 .order('id', desc=True).limit(1).execute())
+            if not r.data:
+                break
+            row = r.data[0]
+            if row.get('prompt_type') == prompt_type:
+                # Double-tap / eki type already cholche — eki job.
+                return row['id'], 1, True
+            if row.get('prompt_type') != 'preread':
+                # Onno type er kaj already cholche — seta alada request,
+                # notun job hobe (niche insert).
+                break
+            reading = row.get('status') == 'working'
+            upd = {
+                'prompt_type': prompt_type, 'kind': 'image',
+                'file_id': file_id, 'chat_id': chat_id,
+                'message_id': message_id, 'type_selected_at': now_iso,
+                'phase': 'reading' if reading else 'generating',
+                'status': 'working' if reading else 'pending',
+            }
+            if row.get('status') == 'read_done':
+                upd['claimed_at'] = None
+                upd['claimed_by'] = None
+            try:
+                u = (client.table('atlasbot_queue').update(upd)
+                     .eq('id', row['id']).eq('status', row['status'])
+                     .eq('prompt_type', 'preread').execute())
+            except Exception:
+                # Unique conflict: eki user+file+type er onno active job
+                # ache (legacy/double-tap) — setai return, reading job
+                # cancel kore dao jate duplicate na hoy.
+                dup = (client.table('atlasbot_queue').select('id')
+                       .eq('user_id', user_id).eq('file_id', file_id)
+                       .eq('prompt_type', prompt_type)
+                       .in_('status', ['pending', 'working'])
+                       .order('id', desc=True).limit(1).execute())
+                if dup.data:
+                    cancel_preread_for(file_unique_id,
+                                       'superseded by active job', user_id)
+                    return dup.data[0]['id'], 1, True
+                raise
+            if u.data:
+                queue_state.note_enqueued(row['id'])
+                return row['id'], 1, False
+            # Race: status/prompt bodle geche (claim ba notes finish) —
+            # abar pore transition koro.
     try:
         ins = client.table('atlasbot_queue').insert({
             'user_id': user_id, 'chat_id': chat_id, 'username': username,
             'first_name': first_name, 'kind': 'image', 'file_id': file_id,
-            'prompt_type': prompt_type, 'status': 'pending', 'message_id': message_id,
+            'prompt_type': prompt_type, 'status': 'pending',
+            'phase': 'generating', 'message_id': message_id,
             'file_unique_id': file_unique_id,
+            'type_selected_at': now_iso,
         }).execute()
     except Exception:
-        # Partial unique index: active duplicate (double-tap) -> existing row.
         dup = (client.table('atlasbot_queue').select('id')
-               .eq('user_id', user_id).eq('file_id', file_id).eq('prompt_type', prompt_type)
+               .eq('user_id', user_id).eq('file_id', file_id)
+               .eq('prompt_type', prompt_type)
                .in_('status', ['pending', 'working'])
                .order('id', desc=True).limit(1).execute())
         if dup.data:
@@ -2839,8 +2893,6 @@ def enqueue_preread_request(user_id: int, chat_id: int, username: str,
     this page (file_unique_id). Returns queue id or None (skip)."""
     if not file_unique_id:
         return None
-    if queue_state.note_preread_seen(file_unique_id):
-        return None  # same page preread recently (memory guard)
     client = get_supabase()
     # Notes already saved for this page -> pora hoye geche, abar na.
     try:
@@ -2851,12 +2903,15 @@ def enqueue_preread_request(user_id: int, chat_id: int, username: str,
             return None
     except Exception:
         pass
-    # Active preread row for same page (onno student holeo) -> duplicate na.
+    # Nijer active job already ache (reading/generating/read_done) ->
+    # notun job na, ektai job phase onujayi egobe. Onno student er job
+    # thakle nijer job hobe, kintu claim er somoy server duplicate
+    # pora/generation atkabe (leader/follower) + cache broadcast debe.
     try:
         r = (client.table('atlasbot_queue').select('id')
+             .eq('user_id', user_id)
              .eq('file_unique_id', file_unique_id)
-             .eq('prompt_type', 'preread')
-             .in_('status', ['pending', 'working'])
+             .in_('status', ['pending', 'working', 'read_done'])
              .limit(1).execute())
         if r.data:
             return None
@@ -2867,6 +2922,7 @@ def enqueue_preread_request(user_id: int, chat_id: int, username: str,
             'user_id': user_id, 'chat_id': chat_id, 'username': username,
             'first_name': first_name, 'kind': 'preread', 'file_id': file_id,
             'prompt_type': 'preread', 'status': 'pending',
+            'phase': 'reading',
             'message_id': None, 'file_unique_id': file_unique_id,
         }).execute()
     except Exception as e:
@@ -2877,20 +2933,29 @@ def enqueue_preread_request(user_id: int, chat_id: int, username: str,
     return qid
 
 
-def cancel_preread_for(file_unique_id: str, reason: str) -> list:
+def cancel_preread_for(file_unique_id: str, reason: str,
+                       user_id: int = None) -> list:
     """Ek kaj ekjon (owner 2026-12-21): real kaj/cache delivery hoye gele
     eki image er preread pending hok ba working hok cancel — 2 jon eki
     page porbe na. Working preread agent finish e 409 pabe, retry na."""
     if not file_unique_id:
         return []
     try:
-        r = (get_supabase().table('atlasbot_queue').update({
+        q = (get_supabase().table('atlasbot_queue').update({
             'status': 'failed',
             'done_at': datetime.now(timezone.utc).isoformat(),
-            'error': reason}).eq('file_unique_id', file_unique_id).eq(
-            'prompt_type', 'preread').in_(
-            'status', ['pending', 'working']).execute())
-        return [row['id'] for row in (r.data or [])]
+            'error': reason}).eq('file_unique_id', file_unique_id).in_(
+            'status', ['pending', 'working', 'read_done']))
+        if user_id:
+            # Cache hit: sudhu nijer job cancel, onno student er kaj na.
+            q = q.eq('user_id', user_id)
+        else:
+            q = q.eq('prompt_type', 'preread')
+        r = q.execute()
+        ids = [row['id'] for row in (r.data or [])]
+        for _qid in ids:
+            queue_state.note_left_pending(_qid)
+        return ids
     except Exception as e:
         log_error(f"preread cancel failed: {e}")
         return []
@@ -2909,11 +2974,11 @@ async def _start_preread(context, user, chat_id: int, file_id: str,
                         file_id, file_unique_id)
         if not qid:
             return
-        log(f"📖 Preread Queue #{qid} enqueued user={user.id}")
+        log(f"📖 Queue #{qid} reading phase enqueued user={user.id}")
         who = user.first_name or 'Student'
         if user.username:
             who += f" (@{user.username})"
-        caption = (f"📖 Image এসেছে — পড়া শুরু (Preread Queue #{qid})\n"
+        caption = (f"📖 Image এসেছে — পড়া শুরু (Queue #{qid})\n"
                    f"👤 {who}\n"
                    f"⏳ Type select করার আগেই page পড়া হচ্ছে")
         kwargs = {}
@@ -2943,7 +3008,7 @@ async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id
     caption = (f"📥 Queue #{qid} — নতুন MCQ request\n"
                f"📋 Type: {type_label}\n"
                f"👤 {who}\n"
-               f"⏳ Muse-01/Muse-02 কাজ শুরু করবে")
+               f"⏳ Agent কাজ শুরু করবে")
     kwargs = {}
     if QUEUE_TOPIC_ID:
         kwargs['message_thread_id'] = QUEUE_TOPIC_ID
@@ -3051,7 +3116,7 @@ def _mcq_cache_fp_index() -> list:
         r = (get_supabase().table('atlasbot_mcq_cache')
              .select('file_unique_id,prompt_type,phash')
              .not_.is_('phash', 'null')
-             .order('created_at', desc=True).limit(60).execute())
+             .order('created_at', desc=True).limit(1000).execute())
         return r.data or []
     except Exception as e:
         log_error(f"mcq cache fp index failed: {e}")
@@ -3128,12 +3193,12 @@ async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
         if unique_id:
             async def _cancel_preread_bg():
                 ids = await _db(cancel_preread_for, unique_id,
-                                'preread superseded by cache hit')
+                                'superseded by cache hit', user.id)
                 for _pid in ids or []:
                     try:
                         await context.bot.send_message(
                             chat_id=QUEUE_GROUP_ID,
-                            text=(f"📖🚫 Preread Queue #{_pid} cancel — "
+                            text=(f"📖🚫 Queue #{_pid} cancel — "
                                   f"cache hit e MCQ instant deowa hoyeche, "
                                   f"eki page 2 jon porbe na।"),
                             message_thread_id=QUEUE_TOPIC_ID)

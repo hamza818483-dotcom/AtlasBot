@@ -133,3 +133,5 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
   eki image er preread pending/working jai hok server cancel kore dey;
   preread finish e 409 (superseded) ele retry/report na, chupchap stop
   — real kaj onno agent (ba nijei) korche, duplicate pora hobe na.
+
+- Single-job design (owner 2026-12-22): ek image = ekta matro Queue job, reading -> generating phase. Type select e notun row hoy na, eki Queue number thake. Notes finish er por job read_done (type select na hole) ba pending generating (type select hole) hoy. Eki page+type e ekjon leader generate kore, follower ra wait kore, leader sesh hole cache broadcast e sobai instant pay. Cache thakle server agent charai instant delivery dey. Agent protocol ager motoi: preread row = notes finish, real row = MCQ finish.

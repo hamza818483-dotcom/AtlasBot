@@ -558,8 +558,9 @@ PREREAD_PENDING_TTL = 600  # 10 min: er por preread stale, claim na
 
 
 def _is_preread(row) -> bool:
-    return (row.get('prompt_type') == PREREAD_PROMPT_TYPE
-            or row.get('kind') == 'preread')
+    # Single-job: type select hole prompt_type bodle jay, kind o image
+    # hoy — tai preread phase sudhu prompt_type diye chena jay.
+    return row.get('prompt_type') == PREREAD_PROMPT_TYPE
 
 
 def _row_age_secs(row):
@@ -571,31 +572,64 @@ def _row_age_secs(row):
         return None
 
 
+def _cached_mcqs_for(file_unique_id, prompt_type):
+    """Exact MCQ cache (page+type) — thakle agent diye abar banano na,
+    server nijei instant delivery debe (mass user, vinno somoy)."""
+    if not file_unique_id or not prompt_type:
+        return None
+    try:
+        r = (get_supabase().table('atlasbot_mcq_cache').select('mcqs')
+             .eq('file_unique_id', file_unique_id)
+             .eq('prompt_type', prompt_type).limit(1).execute())
+        if r.data:
+            raw = r.data[0]['mcqs']
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(data, list) and data:
+                return data
+    except Exception:
+        pass
+    return None
+
+
 def _claim_one_queue_row(agent="Muse-01"):
-    """Atomically claim one pending row, first-grab. Real MCQ rows age,
-    preread row pore (2026-12-21): student wait kore thaka kaj kokhono
-    preread er jonno pichhabe na; agent free thaklei preread dhora pore.
-    Stale preread (>10 min pending) claim na kore failed mark kore dey
-    (student ke kichu pathano hoy na). Returns (row, reserved)."""
+    """Atomically claim one pending row, first-grab. Single-job design
+    (owner 2026-12-22): ek image = ek job, reading -> generating phase.
+    Real kaj age, preread pore. Mass user: eki page+type er ekjon leader
+    generate korle baki follower ra wait kore, leader sesh hole cache
+    broadcast e sobai instant pay — duplicate generation na. Cache
+    already thakle row ta _cached_mcqs shoho return hoy, handler agent
+    charai delivery dey. Returns (row, reserved)."""
     client = get_supabase()
     r = (client.table('atlasbot_queue').select('*')
-         .eq('status', 'pending').order('id').limit(12).execute())
+         .eq('status', 'pending').order('id').limit(50).execute())
     if not r.data:
         return None, False
-    # Real rows first (id order), preread last (id order).
     ordered = sorted(r.data, key=lambda row: (_is_preread(row), row['id']))
+    file_ids = list({row.get('file_unique_id') for row in ordered
+                     if row.get('file_unique_id')})
+    others_by_file = {}
+    if file_ids:
+        try:
+            act = (client.table('atlasbot_queue')
+                   .select('id,user_id,prompt_type,status,phase,file_unique_id')
+                   .in_('file_unique_id', file_ids)
+                   .in_('status', ['pending', 'working', 'read_done'])
+                   .execute())
+            for o in (act.data or []):
+                others_by_file.setdefault(o.get('file_unique_id'),
+                                          []).append(o)
+        except Exception:
+            others_by_file = {}
     reserved = False
     for row in ordered:
+        others = [o for o in others_by_file.get(
+            row.get('file_unique_id'), []) if o['id'] != row['id']]
         if _is_preread(row):
-            # Real row eki image e pending/working thakle preread waste
-            # (duplicate pora) — cancel kore dao, real agent image diyei korbe.
-            try:
-                act = (client.table('atlasbot_queue').select('id')
-                       .eq('file_unique_id', row.get('file_unique_id'))
-                       .neq('prompt_type', PREREAD_PROMPT_TYPE)
-                       .in_('status', ['pending', 'working'])
-                       .limit(1).execute())
-                if act.data:
+            if any(o.get('user_id') == row.get('user_id')
+                   and o.get('prompt_type') != PREREAD_PROMPT_TYPE
+                   and o.get('status') in ('pending', 'working')
+                   for o in others):
+                try:
                     client.table('atlasbot_queue').update({
                         'status': 'failed',
                         'done_at': datetime.now(timezone.utc).isoformat(),
@@ -603,9 +637,14 @@ def _claim_one_queue_row(agent="Muse-01"):
                         'id', row['id']).eq('status', 'pending').execute()
                     import queue_state as _qs0
                     _qs0.note_left_pending(row['id'])
-                    continue
-            except Exception:
-                pass
+                except Exception:
+                    pass
+                continue
+            if any(o.get('status') in ('working', 'read_done')
+                   or o.get('prompt_type') != PREREAD_PROMPT_TYPE
+                   for o in others):
+                reserved = True
+                continue
             age = _row_age_secs(row)
             if age is not None and age > PREREAD_PENDING_TTL:
                 try:
@@ -619,28 +658,39 @@ def _claim_one_queue_row(agent="Muse-01"):
                 except Exception:
                     pass
                 continue
+        else:
+            if any(o.get('status') == 'working'
+                   and o.get('prompt_type') == row.get('prompt_type')
+                   for o in others):
+                reserved = True
+                continue
         if not _rr_assigned(row, agent):
             reserved = True
             continue
+        cached = None
+        if not _is_preread(row):
+            cached = _cached_mcqs_for(row.get('file_unique_id'),
+                                      row.get('prompt_type'))
         now_iso = datetime.now(timezone.utc).isoformat()
         u = (client.table('atlasbot_queue')
              .update({'status': 'working', 'last_heartbeat_at': now_iso,
-                      'claimed_at': now_iso})
+                      'claimed_at': now_iso,
+                      'claimed_by': 'cache' if cached else agent,
+                      'phase': 'reading' if _is_preread(row)
+                               else 'generating'})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
             claimed = u.data[0]
-            if not _is_preread(row) and row.get('file_unique_id'):
-                # Owner rule (2026-12-21): je free/fast sei claim, ek kaj
-                # ekjon. Real row claim hole eki image er preread pending
-                # hok ba already working hok, cancel — 2 jon eki page
-                # porbe na. Working preread agent finish korte gele 409
-                # pabe (superseded), notes save hobe na, retry korbe na.
+            if cached:
+                claimed['_cached_mcqs'] = cached
+            elif not _is_preread(row) and row.get('file_unique_id'):
                 try:
                     cx = (client.table('atlasbot_queue').update({
                         'status': 'failed',
                         'done_at': datetime.now(timezone.utc).isoformat(),
                         'error': 'preread superseded by real row'}).eq(
                         'file_unique_id', row['file_unique_id']).eq(
+                        'user_id', row.get('user_id')).eq(
                         'prompt_type', PREREAD_PROMPT_TYPE).in_(
                         'status', ['pending', 'working']).execute())
                     if cx.data:
@@ -782,12 +832,18 @@ async def queue_claim_download(request: Request):
             if reserved and not rows and time.monotonic() < deadline:
                 # Other agent's turn; long-poll until fallback (5s) or a
                 # new request for this agent arrives.
-                await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                await asyncio.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
                 continue
             if not rows and not reserved:
                 queue_state.force_resync_next()
             break
         queue_state.note_left_pending(row['id'])
+        if row.get('_cached_mcqs'):
+            asyncio.create_task(_deliver_row_mcqs(
+                row, row['_cached_mcqs'], agent,
+                f"⚡ Queue #{row['id']} cache theke instant MCQ "
+                f"deowa hoyeche\n👤 {row.get('first_name') or 'Student'}"))
+            continue
         rows.append(row)
     # Adaptive collect window (2026-12-19 parallel speed): wake turns
     # serialize in the main surface, so clicks a few seconds apart each
@@ -811,6 +867,13 @@ async def queue_claim_download(request: Request):
             if not row:
                 break
             queue_state.note_left_pending(row['id'])
+            if row.get('_cached_mcqs'):
+                asyncio.create_task(_deliver_row_mcqs(
+                    row, row['_cached_mcqs'], agent,
+                    f"⚡ Queue #{row['id']} cache theke instant MCQ "
+                    f"deowa hoyeche\n"
+                    f"👤 {row.get('first_name') or 'Student'}"))
+                continue
             rows.append(row)
     if not rows:
         return {"row": None, "rows": []}
@@ -821,7 +884,7 @@ async def queue_claim_download(request: Request):
         _retry = int(row.get('retry_count') or 0)
         if _is_preread(row):
             asyncio.create_task(_queue_group_notify(
-                f"📖 {agent} Preread Queue #{row['id']} নিলাম — শুধু page পড়ছি (MCQ না)\n"
+                f"📖 {agent} Queue #{row['id']} নিলাম — page পড়ছি\n"
                 f"👤 {_who}"))
         else:
             asyncio.create_task(_queue_group_notify(
@@ -830,7 +893,7 @@ async def queue_claim_download(request: Request):
                 f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
             for _pid in row.get('_cancelled_preread_ids') or []:
                 asyncio.create_task(_queue_group_notify(
-                    f"📖🚫 Preread Queue #{_pid} cancel — real Queue "
+                    f"📖🚫 Queue #{_pid} cancel — real Queue "
                     f"#{row['id']} ekjon e korche, eki page 2 jon "
                     f"porbe na।"))
     images = await asyncio.gather(*[_claim_image_b64(r) for r in rows])
@@ -904,7 +967,22 @@ def _recover_stuck_rows():
          .order('id').limit(10).execute())
     requeued, failed = [], []
     for row in (r.data or []):
-        if _is_preread(row):
+        if _is_preread(row) or row.get('phase') == 'reading':
+            if not _is_preread(row):
+                # Pora stuck, kintu student type select kore wait
+                # korche — generating phase e requeue, fail na.
+                try:
+                    u = (client.table('atlasbot_queue').update({
+                        'status': 'pending', 'phase': 'generating',
+                        'claimed_at': None, 'claimed_by': None,
+                        'retry_count': int(row.get('retry_count') or 0) + 1})
+                        .eq('id', row['id']).eq('status', 'working')
+                        .eq('claimed_at', row['claimed_at']).execute())
+                    if u.data:
+                        requeued.append(u.data[0])
+                except Exception:
+                    pass
+                continue
             # Preread optional: stuck hole chupchap failed, requeue na,
             # student ke error caption na (real flow normal cholbe).
             try:
@@ -936,10 +1014,21 @@ def _recover_stuck_rows():
                  .eq('claimed_at', row['claimed_at']).execute())
             if u.data:
                 requeued.append(u.data[0])
-    # Preread notes cleanup (best effort): 7 din er purono notes muche
+    # Read_done expire: type select na hole 30 min por job sesh,
+    # notes cache e thake, pore select hole notun job notes pabe.
+    try:
+        client.table('atlasbot_queue').update({
+            'status': 'failed', 'phase': 'failed',
+            'done_at': now.isoformat(), 'error': 'read_expired'}).eq(
+            'status', 'read_done').lt(
+            'created_at', (now - timedelta(minutes=30)).isoformat()
+            ).execute()
+    except Exception:
+        pass
+    # Preread notes cleanup (best effort): 30 din er purono notes muche
     # dao, cache table boro hobe na. created_at na thakle chupchap skip.
     try:
-        cutoff_old = (now - timedelta(days=7)).isoformat()
+        cutoff_old = (now - timedelta(days=30)).isoformat()
         client.table('atlasbot_mcq_cache').delete().eq(
             'prompt_type', PREREAD_PROMPT_TYPE).lt(
             'created_at', cutoff_old).execute()
@@ -1052,7 +1141,7 @@ def _finish_clean_mcqs(mcqs):
     return cleaned
 
 
-def _finish_mark_done(row, mcqs):
+def _finish_mark_done(row, mcqs, save_cache=True):
     """Sync DB part of delivery. Returns (quiz_id, caption, keyboard) or
     (None, None, None) if the row is no longer 'working' (duplicate guard).
     Marks the row done BEFORE the caption edit (progress-task race guard)."""
@@ -1078,7 +1167,7 @@ def _finish_mark_done(row, mcqs):
     }, on_conflict='quiz_id').execute()
     # Cache for instant reuse on same page+type (best effort, background
     # thread so it never delays student delivery).
-    if row.get('file_unique_id'):
+    if save_cache and row.get('file_unique_id'):
         def _cache_save():
             try:
                 payload = {
@@ -1103,7 +1192,7 @@ def _finish_mark_done(row, mcqs):
         import threading
         threading.Thread(target=_cache_save, daemon=True).start()
     u = (client.table('atlasbot_queue')
-         .update({'status': 'done',
+         .update({'status': 'done', 'phase': 'done',
                   'done_at': datetime.now(timezone.utc).isoformat()})
          .eq('id', row['id']).eq('status', 'working').execute())
     if not u.data:
@@ -1141,6 +1230,85 @@ def _finish_mark_done(row, mcqs):
     return quiz_id, caption, keyboard
 
 
+
+async def _deliver_row_mcqs(row, mcqs, agent, group_text,
+                            save_cache=True):
+    """Ek job er MCQ delivery: done mark (duplicate guard), caption,
+    pin, group update. Agent finish, cache claim ar follower broadcast
+    sob ek rasta diye jay — delivery ekbar e hoy."""
+    quiz_id, caption, keyboard = await _db(
+        _finish_mark_done, row, mcqs, save_cache)
+    if not quiz_id:
+        return None
+    import queue_state as _qs
+    await _qs.stop_progress(int(row['id']))
+    _qs.note_left_pending(row['id'])
+    if row.get('message_id'):
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                    json={"chat_id": int(row['chat_id']),
+                          "message_id": int(row['message_id']),
+                          "caption": caption, "reply_markup": keyboard})
+            async def _pin():
+                try:
+                    async with httpx.AsyncClient(timeout=15) as c2:
+                        await c2.post(
+                            f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
+                            json={"chat_id": int(row['chat_id']),
+                                  "message_id": int(row['message_id']),
+                                  "disable_notification": True})
+                except Exception:
+                    pass
+            asyncio.create_task(_pin())
+        except Exception as e:
+            print(f"queue deliver caption q{row['id']}: {e}")
+    asyncio.create_task(_queue_group_notify(group_text))
+    return quiz_id
+
+
+async def _broadcast_followers(row, mcqs, agent):
+    """Mass user: eki page+type er follower ra leader er jonno wait
+    korchilo — leader sesh, ekhon sobaike cache theke instant delivery,
+    keu duplicate generate korbe na."""
+    if not row.get('file_unique_id'):
+        return
+    def _fetch_followers():
+        r = (get_supabase().table('atlasbot_queue').select('*')
+             .eq('file_unique_id', row['file_unique_id'])
+             .eq('prompt_type', row.get('prompt_type'))
+             .eq('status', 'pending').neq('id', row['id'])
+             .order('id').limit(50).execute())
+        return r.data or []
+    try:
+        followers = await _db(_fetch_followers)
+    except Exception as e:
+        print(f"broadcast fetch failed q{row['id']}: {e}")
+        return
+    for f in followers:
+        def _claim_follower(f=f):
+            now_iso = datetime.now(timezone.utc).isoformat()
+            u = (get_supabase().table('atlasbot_queue')
+                 .update({'status': 'working', 'phase': 'generating',
+                          'claimed_by': 'cache-broadcast',
+                          'claimed_at': now_iso,
+                          'last_heartbeat_at': now_iso})
+                 .eq('id', f['id']).eq('status', 'pending').execute())
+            return u.data[0] if u.data else None
+        try:
+            claimed = await _db(_claim_follower)
+        except Exception:
+            claimed = None
+        if not claimed:
+            continue
+        await _deliver_row_mcqs(
+            claimed, [dict(m) for m in mcqs], agent,
+            f"⚡ Queue #{claimed['id']} cache theke instant MCQ "
+            f"deowa hoyeche (ek page ekbar banano)\n"
+            f"👤 {claimed.get('first_name') or 'Student'}",
+            save_cache=False)
+
 @app.post("/api/queue/finish")
 async def queue_finish(request: Request):
     """Complete a claimed queue row. Body: {id, status: done|failed,
@@ -1173,10 +1341,29 @@ async def queue_finish(request: Request):
 
     if status == 'failed':
         err = str(body.get('error') or 'MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।')
+        reading = (_is_preread(row) or row.get('phase') == 'reading')
+        if reading and not _is_preread(row):
+            def _requeue_generating():
+                u = (get_supabase().table('atlasbot_queue')
+                     .update({'status': 'pending', 'phase': 'generating',
+                              'claimed_at': None, 'claimed_by': None,
+                              'error': None})
+                     .eq('id', qid).eq('status', 'working').execute())
+                return bool(u.data)
+            if not await _db(_requeue_generating):
+                return JSONResponse({"error": "row no longer working"},
+                                    status_code=409)
+            import queue_state as _qs2
+            _qs2.note_enqueued(int(qid))
+            asyncio.create_task(_queue_group_notify(
+                f"📖 {agent} Queue #{qid} pora fail — MCQ normal "
+                f"flow te hobe, student wait korche।"))
+            return {"ok": True, "id": qid, "status": "pending",
+                    "agent": agent, "requeued": True}
 
         def _mark_failed():
             u = (get_supabase().table('atlasbot_queue')
-                 .update({'status': 'failed',
+                 .update({'status': 'failed', 'phase': 'failed',
                           'done_at': datetime.now(timezone.utc).isoformat(),
                           'error': err})
                  .eq('id', qid).eq('status', 'working').execute())
@@ -1188,8 +1375,8 @@ async def queue_finish(request: Request):
         await _qs2.stop_progress(int(qid))
         if _is_preread(row):
             asyncio.create_task(_queue_group_notify(
-                f"📖 {agent} Preread Queue #{qid} fail — notes holo na, "
-                f"real request normal flow te cholbe।"))
+                f"📖 {agent} Queue #{qid} pora fail — notes holo na, "
+                f"type select hole normal flow te MCQ hobe।"))
             return {"ok": True, "id": qid, "status": "failed",
                     "agent": agent, "preread": True}
         if row.get('message_id'):
@@ -1209,89 +1396,87 @@ async def queue_finish(request: Request):
             f"❌ {agent} Queue #{qid} failed — student-কে error দেওয়া হয়েছে।"))
         return {"ok": True, "id": qid, "status": "failed", "agent": agent}
 
-    if _is_preread(row):
-        # Preread finish (2026-12-21): notes save, poll na, student ke
-        # kichu na. Notes body.notes, ba helper-compat body.mcqs =
-        # {"notes": "..."} / plain string.
-        notes = body.get('notes')
-        if not notes:
-            raw = body.get('mcqs')
-            if isinstance(raw, dict):
-                notes = raw.get('notes')
-            elif isinstance(raw, str):
-                notes = raw
-        notes = str(notes or '').strip()[:12000]
+    _notes_raw = body.get('notes')
+    if not _notes_raw:
+        _raw = body.get('mcqs')
+        if isinstance(_raw, dict):
+            _notes_raw = _raw.get('notes')
+        elif isinstance(_raw, str):
+            _notes_raw = _raw
+    if _is_preread(row) or _notes_raw:
+        notes = str(_notes_raw or '').strip()[:12000]
         if not notes:
             return JSONResponse({"error": "preread notes required"},
                                 status_code=400)
-
-        def _save_preread():
-            u = (get_supabase().table('atlasbot_queue')
-                 .update({'status': 'done',
-                          'done_at': datetime.now(timezone.utc).isoformat()})
-                 .eq('id', qid).eq('status', 'working').execute())
-            if not u.data:
-                return False
+        def _save_notes():
             if row.get('file_unique_id'):
-                try:
-                    get_supabase().table('atlasbot_mcq_cache').upsert({
-                        'file_unique_id': row['file_unique_id'],
-                        'prompt_type': PREREAD_PROMPT_TYPE,
-                        'mcqs': json.dumps({'notes': notes},
-                                           ensure_ascii=False),
-                    }, on_conflict='file_unique_id,prompt_type').execute()
-                except Exception as e:
-                    print(f"preread notes cache save failed q{qid}: {e}")
+                get_supabase().table('atlasbot_mcq_cache').upsert({
+                    'file_unique_id': row['file_unique_id'],
+                    'prompt_type': PREREAD_PROMPT_TYPE,
+                    'mcqs': json.dumps({'notes': notes},
+                                       ensure_ascii=False),
+                }, on_conflict='file_unique_id,prompt_type').execute()
             return True
-
-        if not await _db(_save_preread):
-            return JSONResponse({"error": "row no longer working"},
-                                status_code=409)
+        try:
+            await _db(_save_notes)
+        except Exception as e:
+            print(f"preread notes cache save failed q{qid}: {e}")
         try:
             import queue_state as _qs4
             _qs4.note_preread_notes(row.get('file_unique_id'), notes)
         except Exception:
             pass
-        asyncio.create_task(_queue_group_notify(
-            f"📖✅ {agent} Preread Queue #{qid} done — page pora sesh, "
-            f"notes ready\n👤 {row.get('first_name') or 'Student'}"))
-        return {"ok": True, "id": qid, "status": "done", "agent": agent,
+
+        def _transition(cur):
+            if cur.get('prompt_type') == PREREAD_PROMPT_TYPE:
+                upd = {'status': 'read_done', 'phase': 'read_done',
+                       'claimed_by': None, 'error': None}
+                nxt = 'read_done'
+            else:
+                upd = {'status': 'pending', 'phase': 'generating',
+                       'claimed_at': None, 'claimed_by': None,
+                       'error': None}
+                nxt = 'pending'
+            u = (get_supabase().table('atlasbot_queue').update(upd)
+                 .eq('id', qid).eq('status', 'working')
+                 .eq('prompt_type', cur.get('prompt_type')).execute())
+            return nxt if u.data else None
+
+        nxt = await _db(_transition, row)
+        if not nxt:
+            row2 = await _db(_fetch_row)
+            if row2 and row2.get('status') == 'working':
+                nxt = await _db(_transition, row2)
+                row = row2
+        if not nxt:
+            return JSONResponse({"error": "row no longer working"},
+                                status_code=409)
+        if nxt == 'pending':
+            import queue_state as _qs5
+            _qs5.note_enqueued(int(qid))
+            asyncio.create_task(_queue_group_notify(
+                f"📖✅ {agent} Queue #{qid} page pora sesh — ekhon "
+                f"MCQ banano hobe\n"
+                f"👤 {row.get('first_name') or 'Student'}"))
+        else:
+            asyncio.create_task(_queue_group_notify(
+                f"📖✅ {agent} Queue #{qid} page pora sesh — notes "
+                f"ready, type select er wait\n"
+                f"👤 {row.get('first_name') or 'Student'}"))
+        return {"ok": True, "id": qid, "status": nxt, "agent": agent,
                 "preread": True, "notes_chars": len(notes)}
 
     try:
         mcqs = _finish_clean_mcqs(body.get('mcqs'))
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
-    quiz_id, caption, keyboard = await _db(_finish_mark_done, row, mcqs)
+    quiz_id = await _deliver_row_mcqs(
+        row, mcqs, agent,
+        f"✅ {agent} Queue #{qid} done — {len(mcqs)}টা MCQ পাঠানো হয়েছে\n"
+        f"👤 {row.get('first_name') or 'Student'}")
     if not quiz_id:
         return JSONResponse({"error": "row no longer working"}, status_code=409)
-    import queue_state as _qs3
-    await _qs3.stop_progress(int(qid))
-    if row.get('message_id'):
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
-                    json={"chat_id": int(row['chat_id']),
-                          "message_id": int(row['message_id']),
-                          "caption": caption, "reply_markup": keyboard})
-            # Pin in background so delivery response never waits on it.
-            async def _pin():
-                try:
-                    async with httpx.AsyncClient(timeout=15) as c2:
-                        await c2.post(
-                            f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
-                            json={"chat_id": int(row['chat_id']),
-                                  "message_id": int(row['message_id']),
-                                  "disable_notification": True})
-                except Exception:
-                    pass
-            asyncio.create_task(_pin())
-        except Exception as e:
-            print(f"queue finish caption q{qid}: {e}")
-    asyncio.create_task(_queue_group_notify(
-        f"✅ {agent} Queue #{qid} done — {len(mcqs)}টা MCQ পাঠানো হয়েছে\n"
-        f"👤 {row.get('first_name') or 'Student'}"))
+    asyncio.create_task(_broadcast_followers(row, mcqs, agent))
     return {"ok": True, "id": qid, "status": "done", "agent": agent,
             "quiz_id": quiz_id, "mcq_count": len(mcqs)}
 

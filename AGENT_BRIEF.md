@@ -25,3 +25,5 @@ notes na thakle normal kaj, wait na. Real MCQ row preread er age.
 claim, real MCQ preread er age, timing report kaj seshei
 (dhorechi Xs, MCQ Ys, mot Zs), 502 ele 3 bar retry, stuck recover.
 Ek kaj ekjon (2026-12-21): je free/fast sei claim; real row claim hole eki image er preread (pending/working) server cancel kore, preread finish e 409 ele retry/report na, stop.
+
+Single-job (2026-12-22): ek image ek Queue, reading->generating phase, type select e notun row na. Eki page+type leader ekjon, follower cache broadcast instant. Cache thakle server instant delivery. Agent kaj ager motoi notes/MCQ finish.
