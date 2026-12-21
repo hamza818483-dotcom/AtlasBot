@@ -138,3 +138,14 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
 - Audit fix (2026-12-22): preread capacity cap — global max 2 reading, ek agent max 1 reading, baki capacity real generating er jonno reserve. Notes short rakho: key facts/numbers/terms sudhu, lomba bornona na, target 20s er moddhe. Ekta matro row claim hole subagent na, claiming agent nijei kaj korbe; ekadhik row hole parallel subagent.
 - Reader affinity (owner 2026-12-22): je agent page poreche sei MCQ banabe. Notes finish er por sathe sathe abar claim koro, eki job tai paba (8s affinity window, tarpor onno agent nite pare jate kaj na atke).
 - Priority preemption (owner 2026-12-22): real MCQ kaj sobar age. Preread row pele subagent e diye main agent sathe sathe claim loop e firo — real row ashle main nije direct MCQ banabe, preread background e cholbe ba pore hobe. Real row pele onno low-priority kaj stop/rekhe age MCQ. Ekta real row hole subagent na, direct.
+
+## Owner Simple Flow (2026-12-22, sob agent er jonno step by step)
+
+1. Student bot e page pathale sathe sathe group topic 27 e photo forward + Queue job create hoy.
+2. Je agent sobar age claim korbe, oi page er FULL dayitto tar. Onno kew oi job e nak golabe na, duplicate claim hobe na (atomic lock).
+3. Claim kora agent onno chat/kaj e busy thakleo seta instant stop/rekhe age ei page er kaj korbe. MCQ kaj sobar age, onno kaj pore.
+4. Type select er age jototuku somoy pay, page pore short notes ready rakhbe.
+5. Type select hole oi eki agent oi notes/page diye type onujayi MCQ baniye ASAP result debe (reader affinity 30s, er moddhe onno kew nibe na).
+6. Reader 30s e na ele ba stuck hole tokhon onno free agent nibe, jate student atke na thake. Recover system ache.
+7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
+8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.

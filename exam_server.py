@@ -690,7 +690,7 @@ def _claim_one_queue_row(agent="Muse-01"):
                 continue
             # Reader affinity (owner 2026-12-22): je page poreche sei
             # MCQ banabe. Notes finish/type select er por 8s sudhu
-            # reader claim korte parbe; reader na ele je free sei nibe
+            # reader claim korte parbe; 30s e reader na ele je free sei nibe
             # jate kaj atke na thake.
             _reader = row.get('claimed_by')
             if _reader and _reader != agent and row.get('claimed_at'):
@@ -700,7 +700,7 @@ def _claim_one_queue_row(agent="Muse-01"):
                         ).total_seconds()
                 except Exception:
                     _age = 99
-                if _age < 8:
+                if _age < 30:
                     reserved = True
                     continue
         if not _rr_assigned(row, agent):
@@ -1475,7 +1475,7 @@ async def queue_finish(request: Request):
             else:
                 # Reader affinity: je poreche sei MCQ banabe, tai
                 # claimed_by reader e thake, claimed_at affinity
-                # window er shuru (8s, tarpor je free sei nibe).
+                # window er shuru (30s, tarpor je free sei nibe).
                 upd = {'status': 'pending', 'phase': 'generating',
                        'claimed_at': datetime.now(timezone.utc).isoformat(),
                        'claimed_by': agent, 'error': None}

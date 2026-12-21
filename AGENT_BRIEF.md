@@ -30,3 +30,14 @@ Single-job (2026-12-22): ek image ek Queue, reading->generating phase, type sele
 Audit fix 2026-12-22: preread cap global 2 / per-agent 1, notes short (20s target), single row nijei koro subagent na.
 Reader affinity: je poreche sei MCQ banabe, notes finish er por sathe sathe claim koro (8s window).
 Priority: real MCQ age sob. Preread subagent e diye claim loop e firo, real ele direct MCQ, onno kaj pore.
+
+## Owner Simple Flow (2026-12-22, sob agent er jonno step by step)
+
+1. Student bot e page pathale sathe sathe group topic 27 e photo forward + Queue job create hoy.
+2. Je agent sobar age claim korbe, oi page er FULL dayitto tar. Onno kew oi job e nak golabe na, duplicate claim hobe na (atomic lock).
+3. Claim kora agent onno chat/kaj e busy thakleo seta instant stop/rekhe age ei page er kaj korbe. MCQ kaj sobar age, onno kaj pore.
+4. Type select er age jototuku somoy pay, page pore short notes ready rakhbe.
+5. Type select hole oi eki agent oi notes/page diye type onujayi MCQ baniye ASAP result debe (reader affinity 30s, er moddhe onno kew nibe na).
+6. Reader 30s e na ele ba stuck hole tokhon onno free agent nibe, jate student atke na thake. Recover system ache.
+7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
+8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
