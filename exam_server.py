@@ -664,6 +664,11 @@ def _claim_one_queue_row(agent="Muse-01"):
             if reading_working >= 2 or my_reading >= 1:
                 reserved = True
                 continue
+            # Real kaj pending thakle preread claim ekdom na — student
+            # wait kora MCQ age, pora pore (owner priority rule).
+            if any(not _is_preread(o) for o in ordered):
+                reserved = True
+                continue
             age = _row_age_secs(row)
             if age is not None and age > PREREAD_PENDING_TTL:
                 try:
