@@ -145,8 +145,8 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
 2. Je agent sobar age claim korbe, oi page er FULL dayitto tar. Onno kew oi job e nak golabe na, duplicate claim hobe na (atomic lock).
 3. Claim kora agent onno chat/kaj e busy thakleo seta instant stop/rekhe age ei page er kaj korbe. MCQ kaj sobar age, onno kaj pore.
 4. Type select er age jototuku somoy pay, page pore short notes ready rakhbe.
-5. Type select hole oi eki agent oi notes/page diye type onujayi MCQ baniye ASAP result debe (reader affinity 30s, er moddhe onno kew nibe na).
-6. Reader 30s e na ele ba stuck hole tokhon onno free agent nibe, jate student atke na thake. Recover system ache.
+5. Type select hole oi eki agent oi notes/page diye type onujayi MCQ baniye ASAP result debe (reader affinity 12s, er moddhe onno kew nibe na).
+6. Reader 12s e na ele ba stuck hole tokhon onno free agent nibe, jate student atke na thake. Recover system ache.
 7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
 8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
 
