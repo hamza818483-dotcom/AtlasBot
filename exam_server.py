@@ -587,6 +587,25 @@ def _claim_one_queue_row(agent="Muse-01"):
     reserved = False
     for row in ordered:
         if _is_preread(row):
+            # Real row eki image e pending/working thakle preread waste
+            # (duplicate pora) — cancel kore dao, real agent image diyei korbe.
+            try:
+                act = (client.table('atlasbot_queue').select('id')
+                       .eq('file_unique_id', row.get('file_unique_id'))
+                       .neq('prompt_type', PREREAD_PROMPT_TYPE)
+                       .in_('status', ['pending', 'working'])
+                       .limit(1).execute())
+                if act.data:
+                    client.table('atlasbot_queue').update({
+                        'status': 'failed',
+                        'done_at': datetime.now(timezone.utc).isoformat(),
+                        'error': 'preread superseded by real row'}).eq(
+                        'id', row['id']).eq('status', 'pending').execute()
+                    import queue_state as _qs0
+                    _qs0.note_left_pending(row['id'])
+                    continue
+            except Exception:
+                pass
             age = _row_age_secs(row)
             if age is not None and age > PREREAD_PENDING_TTL:
                 try:
@@ -609,6 +628,17 @@ def _claim_one_queue_row(agent="Muse-01"):
                       'claimed_at': now_iso})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
+            if not _is_preread(row) and row.get('file_unique_id'):
+                try:
+                    client.table('atlasbot_queue').update({
+                        'status': 'failed',
+                        'done_at': datetime.now(timezone.utc).isoformat(),
+                        'error': 'preread superseded by real row'}).eq(
+                        'file_unique_id', row['file_unique_id']).eq(
+                        'prompt_type', PREREAD_PROMPT_TYPE).eq(
+                        'status', 'pending').execute()
+                except Exception:
+                    pass
             return u.data[0], False
     return None, reserved
 
@@ -782,7 +812,7 @@ async def queue_claim_download(request: Request):
         _retry = int(row.get('retry_count') or 0)
         if _is_preread(row):
             asyncio.create_task(_queue_group_notify(
-                f"📖 {agent} Preread Queue #{row['id']} নিলাম — page পড়ছি\n"
+                f"📖 {agent} Preread Queue #{row['id']} নিলাম — শুধু page পড়ছি (MCQ না)\n"
                 f"👤 {_who}"))
         else:
             asyncio.create_task(_queue_group_notify(
@@ -854,7 +884,7 @@ _RECOVER_TOPIC_ID = 27
 def _recover_stuck_rows():
     client = get_supabase()
     now = datetime.now(timezone.utc)
-    cutoff = (now - timedelta(seconds=100)).isoformat()
+    cutoff = (now - timedelta(seconds=180)).isoformat()
     r = (client.table('atlasbot_queue').select('*')
          .eq('status', 'working').lt('claimed_at', cutoff)
          .order('id').limit(10).execute())
@@ -931,7 +961,7 @@ async def _recover_notify(requeued, failed, agent="Muse-01"):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (working >100s from claim). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (working >180s from claim). Key-protected, throttled 15s."""
     import queue_state, time as _time
     global _RECOVER_LAST
     agent = _queue_agent(request.headers.get("x-queue-key", ""))
