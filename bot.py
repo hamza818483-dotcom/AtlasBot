@@ -3013,9 +3013,14 @@ async def _start_preread(context, user, chat_id: int, file_id: str,
         if QUEUE_TOPIC_ID:
             kwargs['message_thread_id'] = QUEUE_TOPIC_ID
         try:
-            await context.bot.send_photo(chat_id=QUEUE_GROUP_ID,
+            sent = await context.bot.send_photo(chat_id=QUEUE_GROUP_ID,
                                          photo=file_id, caption=caption,
                                          **kwargs)
+            try:
+                get_supabase().table('atlasbot_queue').update(
+                    {'group_message_id': sent.message_id}).eq('id', qid).execute()
+            except Exception:
+                pass
         except Exception:
             try:
                 await context.bot.send_message(chat_id=QUEUE_GROUP_ID,
@@ -3041,8 +3046,23 @@ async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id
     if QUEUE_TOPIC_ID:
         kwargs['message_thread_id'] = QUEUE_TOPIC_ID
     try:
-        await context.bot.send_photo(chat_id=QUEUE_GROUP_ID, photo=file_id,
-                                     caption=caption, **kwargs)
+        gid = None
+        try:
+            r = get_supabase().table('atlasbot_queue').select('group_message_id').eq('id', qid).limit(1).execute()
+            gid = r.data[0].get('group_message_id') if r.data else None
+        except Exception:
+            gid = None
+        if gid:
+            await context.bot.edit_message_caption(chat_id=QUEUE_GROUP_ID,
+                message_id=gid, caption=caption)
+        else:
+            sent = await context.bot.send_photo(chat_id=QUEUE_GROUP_ID, photo=file_id,
+                                         caption=caption, **kwargs)
+            try:
+                get_supabase().table('atlasbot_queue').update(
+                    {'group_message_id': sent.message_id}).eq('id', qid).execute()
+            except Exception:
+                pass
     except Exception as e:
         log_error(f"queue group photo notify failed: {e}")
         try:

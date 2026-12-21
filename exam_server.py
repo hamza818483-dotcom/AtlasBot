@@ -787,13 +787,32 @@ def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) ->
         return image_bytes
 
 async def _queue_group_notify(text: str):
-    """One group update per queue stage, Muse-01 identity (User Requests topic)."""
+    """Owner rule: ektai group message, forwarded image er caption ei sob
+    update edit hobe, alada message na."""
     try:
+        import re as _re
+        m = _re.search(r"Queue #(\d+)", text)
+        gid = None
+        if m:
+            try:
+                r = get_supabase().table('atlasbot_queue').select(
+                    'group_message_id,first_name,username,prompt_type').eq(
+                    'id', int(m.group(1))).limit(1).execute()
+                if r.data:
+                    gid = r.data[0].get('group_message_id')
+            except Exception:
+                gid = None
         async with httpx.AsyncClient(timeout=15) as client:
-            await client.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={"chat_id": -1005837164302, "message_thread_id": 27,
-                      "text": text})
+            if gid:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                    json={"chat_id": -1005837164302, "message_id": int(gid),
+                          "caption": text[:1024]})
+            else:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    json={"chat_id": -1005837164302, "message_thread_id": 27,
+                          "text": text})
     except Exception as e:
         print(f"queue group notify failed: {e}")
 
