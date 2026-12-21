@@ -28,3 +28,4 @@ Ek kaj ekjon (2026-12-21): je free/fast sei claim; real row claim hole eki image
 
 Single-job (2026-12-22): ek image ek Queue, reading->generating phase, type select e notun row na. Eki page+type leader ekjon, follower cache broadcast instant. Cache thakle server instant delivery. Agent kaj ager motoi notes/MCQ finish.
 Audit fix 2026-12-22: preread cap global 2 / per-agent 1, notes short (20s target), single row nijei koro subagent na.
+Reader affinity: je poreche sei MCQ banabe, notes finish er por sathe sathe claim koro (8s window).

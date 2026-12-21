@@ -683,6 +683,21 @@ def _claim_one_queue_row(agent="Muse-01"):
                    for o in others):
                 reserved = True
                 continue
+            # Reader affinity (owner 2026-12-22): je page poreche sei
+            # MCQ banabe. Notes finish/type select er por 8s sudhu
+            # reader claim korte parbe; reader na ele je free sei nibe
+            # jate kaj atke na thake.
+            _reader = row.get('claimed_by')
+            if _reader and _reader != agent and row.get('claimed_at'):
+                try:
+                    _age = (datetime.now(timezone.utc) - datetime.fromisoformat(
+                        str(row['claimed_at']).replace('Z', '+00:00'))
+                        ).total_seconds()
+                except Exception:
+                    _age = 99
+                if _age < 8:
+                    reserved = True
+                    continue
         if not _rr_assigned(row, agent):
             reserved = True
             continue
@@ -1453,9 +1468,12 @@ async def queue_finish(request: Request):
                        'error': None}
                 nxt = 'read_done'
             else:
+                # Reader affinity: je poreche sei MCQ banabe, tai
+                # claimed_by reader e thake, claimed_at affinity
+                # window er shuru (8s, tarpor je free sei nibe).
                 upd = {'status': 'pending', 'phase': 'generating',
-                       'claimed_at': None, 'claimed_by': None,
-                       'error': None}
+                       'claimed_at': datetime.now(timezone.utc).isoformat(),
+                       'claimed_by': agent, 'error': None}
                 nxt = 'pending'
             u = (get_supabase().table('atlasbot_queue').update(upd)
                  .eq('id', qid).eq('status', 'working')

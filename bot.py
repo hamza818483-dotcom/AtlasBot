@@ -2859,8 +2859,9 @@ def enqueue_mcq_request(user_id: int, chat_id: int, username: str, first_name: s
                 'status': 'working' if reading else 'pending',
             }
             if row.get('status') == 'read_done':
-                upd['claimed_at'] = None
-                upd['claimed_by'] = None
+                # Reader affinity: je page poreche sei MCQ banabe,
+                # claimed_by rekhe affinity window shuru (8s).
+                upd['claimed_at'] = now_iso
             try:
                 u = (client.table('atlasbot_queue').update(upd)
                      .eq('id', row['id']).eq('status', row['status'])
