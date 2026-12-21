@@ -149,3 +149,5 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
 6. Reader 30s e na ele ba stuck hole tokhon onno free agent nibe, jate student atke na thake. Recover system ache.
 7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
 8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
+
+Leader/follower nai (owner 2026-12-22): sobai sobar kaj alada, cache thakle instant delivery emnitei ashe.

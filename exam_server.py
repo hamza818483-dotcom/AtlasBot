@@ -594,9 +594,8 @@ def _cached_mcqs_for(file_unique_id, prompt_type):
 def _claim_one_queue_row(agent="Muse-01"):
     """Atomically claim one pending row, first-grab. Single-job design
     (owner 2026-12-22): ek image = ek job, reading -> generating phase.
-    Real kaj age, preread pore. Mass user: eki page+type er ekjon leader
-    generate korle baki follower ra wait kore, leader sesh hole cache
-    broadcast e sobai instant pay — duplicate generation na. Cache
+    Real kaj age, preread pore. Leader/follower nai (owner 2026-12-22):
+    sobai sobar kaj alada. Cache
     already thakle row ta _cached_mcqs shoho return hoy, handler agent
     charai delivery dey. Returns (row, reserved)."""
     client = get_supabase()
@@ -683,11 +682,6 @@ def _claim_one_queue_row(agent="Muse-01"):
                     pass
                 continue
         else:
-            if any(o.get('status') == 'working'
-                   and o.get('prompt_type') == row.get('prompt_type')
-                   for o in others):
-                reserved = True
-                continue
             # Reader affinity (owner 2026-12-22): je page poreche sei
             # MCQ banabe. Notes finish/type select er por 8s sudhu
             # reader claim korte parbe; 30s e reader na ele je free sei nibe
@@ -1519,7 +1513,6 @@ async def queue_finish(request: Request):
         f"👤 {row.get('first_name') or 'Student'}")
     if not quiz_id:
         return JSONResponse({"error": "row no longer working"}, status_code=409)
-    asyncio.create_task(_broadcast_followers(row, mcqs, agent))
     return {"ok": True, "id": qid, "status": "done", "agent": agent,
             "quiz_id": quiz_id, "mcq_count": len(mcqs)}
 
