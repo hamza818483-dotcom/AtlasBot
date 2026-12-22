@@ -2139,7 +2139,13 @@ def _esc(s) -> str:
         s = ""
     elif not isinstance(s, str):
         s = str(s)
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # Stored safe formatting (<b>Answer:</b>, sub/sup) real render hobe,
+    # literal tag na — baki sob escaped-i thake.
+    import re as _re
+    out = _re.sub(r"&lt;(/?)(b|strong|i|em|u|sub|sup)&gt;", r"<\1\2>", out, flags=_re.I)
+    out = _re.sub(r"&lt;br\s*/?&gt;", "<br>", out, flags=_re.I)
+    return out
 
 def _not_found_html() -> str:
     return """<!DOCTYPE html>
