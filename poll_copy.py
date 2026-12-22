@@ -320,6 +320,18 @@ def _pcpoll_cache_put(mcqs: list) -> str:
     return key
 
 
+import re as _re_html
+def _strip_html_text(s) -> str:
+    """Poll question/option/explanation plain text: stored <b> etc tag
+    literal dekhabe na — tag khule, entity decode kore dao."""
+    s = str(s or "")
+    s = _re_html.sub(r"<br\s*/?>", "\n", s, flags=_re_html.I)
+    s = _re_html.sub(r"<[^>]+>", "", s)
+    return (s.replace("&lt;", "<").replace("&gt;", ">")
+             .replace("&quot;", '"').replace("&#39;", "'")
+             .replace("&nbsp;", " ").replace("&amp;", "&"))
+
+
 async def _send_polls_direct(chat_id: int, context, mcqs: list, back_link: str = None) -> int:
     """Sends each mcq as a fresh live quiz poll, no pre-message, no
     countdown, no extra text -- just the polls, one after another.
@@ -339,9 +351,9 @@ async def _send_polls_direct(chat_id: int, context, mcqs: list, back_link: str =
         # explanation <=200 chars. Violating these makes send_poll raise
         # BadRequest, which was previously only logged and silently dropped
         # the poll with no trace to the user. Truncate defensively instead.
-        question = (mcq["question"] or "প্রশ্ন")[:300]
-        opts = [o[:100] for o in opts][:10]
-        explanation = mcq["explanation"] or None
+        question = _strip_html_text(mcq["question"] or "প্রশ্ন")[:300]
+        opts = [_strip_html_text(o)[:100] for o in opts][:10]
+        explanation = _strip_html_text(mcq["explanation"]) or None
         if explanation:
             explanation = explanation[:200]
         is_last = (idx == len(mcqs) - 1)
