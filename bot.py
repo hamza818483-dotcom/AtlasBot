@@ -1144,9 +1144,21 @@ def apply_tag_exp(mcqs: List[Dict]) -> List[Dict]:
         result.append(m)
     return result
 
+
+import re as _re_html
+def _strip_html_text(s) -> str:
+    """Poll question/option/explanation plain text: stored <b> etc tag
+    literal dekhabe na — tag khule, entity decode kore dao."""
+    s = str(s or "")
+    s = _re_html.sub(r"<br\s*/?>", "\n", s, flags=_re_html.I)
+    s = _re_html.sub(r"<[^>]+>", "", s)
+    return (s.replace("&lt;", "<").replace("&gt;", ">")
+             .replace("&quot;", '"').replace("&#39;", "'")
+             .replace("&nbsp;", " ").replace("&amp;", "&"))
+
 def format_poll_question(mcq: Dict, q_num: int) -> str:
     tag = mcq.get('_tag', '')
-    q = mcq.get('question', '')
+    q = _strip_html_text(mcq.get('question', ''))
     if tag:
         text = f"[{tag}]\n\n{q_num}. {q}"
     else:
@@ -1154,7 +1166,7 @@ def format_poll_question(mcq: Dict, q_num: int) -> str:
     return text[:300]
 
 def format_explanation(mcq: Dict) -> str:
-    exp = mcq.get('explanation', 'ব্যাখ্যা পাওয়া যায়নি')
+    exp = _strip_html_text(mcq.get('explanation', 'ব্যাখ্যা পাওয়া যায়নি'))
     suffix = mcq.get('_exp', '')
     if suffix:
         text = f"{exp}\n\n📌 {suffix}"
@@ -3492,7 +3504,7 @@ async def handle_poll_solve(query, quiz_id: str, user) -> None:
         try:
             q_text = format_poll_question(mcq, i + 1)
             exp_text = format_explanation(mcq)
-            options = [str(o)[:100] for o in mcq['options'][:4]]
+            options = [_strip_html_text(o)[:100] for o in mcq['options'][:4]]
             correct_id = mcq.get('answer', 0)
             try:
                 correct_id = int(correct_id)
@@ -3583,7 +3595,7 @@ async def send_quiz_poll(chat_id: int) -> None:
     timer = quiz['timer']
     q_text = format_poll_question(mcq, idx + 1)
     exp_text = format_explanation(mcq)
-    options = [o[:100] for o in mcq['options'][:4]]  # max 100 chars per option
+    options = [_strip_html_text(o)[:100] for o in mcq['options'][:4]]  # max 100 chars per option
     q_text = q_text[:300]  # max 300 chars for question
     correct_id = mcq.get('answer', 0)
     try:
@@ -5259,13 +5271,13 @@ async def cmd_live(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await send_countdown(chat_id)
         for i, mcq in enumerate(mcqs):
             try:
-                q_text = f"প্রশ্ন {i+1}/{len(mcqs)}\n\n{mcq['question']}"
+                q_text = f"প্রশ্ন {i+1}/{len(mcqs)}\n\n{_strip_html_text(mcq['question'])}"
                 if len(q_text) > 300:
                     q_text = q_text[:297] + "..."
-                exp_text = mcq.get('explanation', '')
+                exp_text = _strip_html_text(mcq.get('explanation', ''))
                 if len(exp_text) > 200:
                     exp_text = exp_text[:197] + "..."
-                options = [str(o)[:100] for o in mcq['options'][:4]]
+                options = [_strip_html_text(o)[:100] for o in mcq['options'][:4]]
                 correct_id = mcq.get('answer', 0)
                 try:
                     correct_id = int(correct_id)
