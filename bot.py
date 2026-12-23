@@ -3582,6 +3582,15 @@ async def send_first_question(query, chat_id: int) -> None:
     if not quiz:
         await query.message.reply_text("❌ Quiz session expired। আবার শুরু করুন।")
         return
+    # Owner rule: Start Quiz tap hole button vanish, double start na.
+    try:
+        await query.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if quiz.get('started'):
+        return
+    quiz['started'] = True
+    quiz['start_message_id'] = query.message.message_id
     quiz['current_index'] = 0
     (await _db(save_active_quiz, chat_id, quiz))
     await send_countdown(chat_id)
@@ -3611,9 +3620,11 @@ async def send_quiz_poll(chat_id: int) -> None:
     if correct_id >= len(options) or correct_id < 0:
         correct_id = 0
     try:
+        _reply_id = quiz.get('start_message_id')
         msg = await application.bot.send_poll(
             chat_id=chat_id, question=q_text, options=options, type=Poll.QUIZ,
             correct_option_id=correct_id, explanation=exp_text, is_anonymous=False, open_period=timer,
+            **({'reply_to_message_id': _reply_id} if _reply_id else {}),
         )
         poll_id = msg.poll.id
         quiz['current_poll_id'] = poll_id
@@ -3740,7 +3751,8 @@ async def end_quiz(chat_id: int) -> None:
     except Exception as e:
         log_error(f"Save result error: {e}")
     try:
-        await application.bot.send_message(chat_id=chat_id, text=result_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN)
+        _reply_id = quiz.get('start_message_id')
+        await application.bot.send_message(chat_id=chat_id, text=result_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN, **({'reply_to_message_id': _reply_id} if _reply_id else {}))
     except Exception as e:
         log_error(f"Send result error: {e}")
     challenge = _challenge_map.pop(chat_id, None)

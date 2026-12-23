@@ -157,3 +157,9 @@ OWNER NOTES RULE (2026-12-22): Image pora sesh hole notes 5 min ready thakbe, ta
 
 ## Group update: ektai image message, caption ei sob (owner 2026-12-23)
 Group topic 27 e proti Queue er jonno EKTA image message. Notun request, claim (kon account claim koreche shoho), page pora, MCQ banano, done, recover, fail — sob stage oi image er caption edit kore update hobe. Alada text message ekdom na, agent nijeo group e alada update message pathabe na. Caption e queue, type, user, claim account, status thakbe.
+
+
+## Delivery sajano (owner 2026-12-23)
+- Website Exam: prottek MCQ question er ek line upore [ATLAS] tag.
+- Quiz: Start Quiz tap hole button vanish, double start na.
+- Quiz poll gulo Start Quiz message ke reply kore ashbe, end/result message porjonto reply akare.
