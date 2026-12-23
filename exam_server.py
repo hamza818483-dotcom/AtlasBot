@@ -2825,7 +2825,7 @@ function startHall() {
     userAnswers = {}; bookmarks = {}; submitted = false; totalLeft = totalSec;
     let html = '';
     questions.forEach((q, qi) => {
-        const tagPrefix = q._tag ? '['+q._tag+']\n\n' : '';
+        const tagPrefix = '[ATLAS]\n' + (q._tag && q._tag!=='ATLAS' ? '['+q._tag+']\n' : '');
         html += '<div class="mcq-card'+(qi===0?' current':'')+'" id="qCard'+qi+'">'
             + '<div class="q-head"><span class="q-num">প্রশ্ন '+(qi+1)+'/'+questions.length+'</span>'
             + '<button class="bm-btn" id="bmBtn'+qi+'" onclick="toggleBm('+qi+')">🔖</button></div>'
@@ -3082,7 +3082,7 @@ function buildSolve(filter) {
         html+='<div class="q-head"><span class="q-result-badge '+st+'">'+stL+'</span>'
             + '<button class="bm-btn'+bmActive+'" id="bmBtnR'+i+'" onclick="toggleBm('+i+')">🔖</button></div>';
         html+='<div class="q-head"><span class="q-num">প্রশ্ন '+(i+1)+'/'+questions.length+'</span></div>';
-        const tagPrefix = q._tag ? '['+q._tag+']\n\n' : '';
+        const tagPrefix = '[ATLAS]\n' + (q._tag && q._tag!=='ATLAS' ? '['+q._tag+']\n' : '');
         html+='<div class="q-text">'+(tagPrefix+q.question).replace(/\n/g,'<br>')+'</div>';
         q.options.forEach((opt,oi)=>{
             let cls='opt locked',icon='';
