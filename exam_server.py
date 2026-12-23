@@ -787,32 +787,87 @@ def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) ->
         return image_bytes
 
 async def _queue_group_notify(text: str):
-    """Owner rule: ektai group message, forwarded image er caption ei sob
-    update edit hobe, alada message na."""
+    """Owner rule (2026-12-23): group topic 27 e EKTAl image message,
+    tar caption ei sob stage edit hobe — claim account shoho. Alada
+    text message ekdom na. Caption e queue, type, user, claim account,
+    status thake; status line holo caller er text."""
     try:
         import re as _re
         m = _re.search(r"Queue #(\d+)", text)
-        gid = None
-        if m:
-            try:
-                r = get_supabase().table('atlasbot_queue').select(
-                    'group_message_id,first_name,username,prompt_type').eq(
-                    'id', int(m.group(1))).limit(1).execute()
-                if r.data:
-                    gid = r.data[0].get('group_message_id')
-            except Exception:
-                gid = None
+        if not m:
+            print(f"queue group notify skipped, no queue id: {text[:80]}")
+            return
+        qid = int(m.group(1))
+        row = {}
+        try:
+            r = get_supabase().table('atlasbot_queue').select(
+                'group_message_id,first_name,username,prompt_type,'
+                'claimed_by,file_id').eq('id', qid).limit(1).execute()
+            if r.data:
+                row = r.data[0]
+        except Exception as e:
+            print(f"queue group notify row fetch q{qid}: {e}")
+        who = row.get('first_name') or 'Student'
+        if row.get('username'):
+            who += f" (@{row['username']})"
+        type_label = PROMPT_DISPLAY_NAMES.get(
+            row.get('prompt_type'), row.get('prompt_type') or '')
+        lines = [f"📥 Queue #{qid} — MCQ request"]
+        if type_label and row.get('prompt_type') != 'preread':
+            lines.append(f"📋 Type: {type_label}")
+        lines.append(f"👤 {who}")
+        if row.get('claimed_by') and row['claimed_by'] not in (
+                'cache', 'cache-broadcast'):
+            lines.append(f"🤖 Claim: {row['claimed_by']}")
+        lines.append(text)
+        caption = "\n".join(lines)[:1024]
+        gid = row.get('group_message_id')
         async with httpx.AsyncClient(timeout=15) as client:
-            if gid:
-                await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
-                    json={"chat_id": -1005837164302, "message_id": int(gid),
-                          "caption": text[:1024]})
-            else:
-                await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                    json={"chat_id": -1005837164302, "message_thread_id": 27,
-                          "text": text})
+            for attempt in range(3):
+                if gid:
+                    resp = await client.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                        json={"chat_id": -1005837164302,
+                              "message_id": int(gid), "caption": caption})
+                    try:
+                        ok = resp.json().get('ok')
+                        desc = resp.json().get('description', '')
+                    except Exception:
+                        ok, desc = False, resp.text[:120]
+                    if ok or 'message is not modified' in desc:
+                        return
+                    print(f"queue group caption edit q{qid} try{attempt}: {desc}")
+                    if 'message to edit not found' in desc:
+                        gid = None  # image message nai, notun image pathao
+                    else:
+                        await asyncio.sleep(1 + attempt)
+                        continue
+                if not gid and row.get('file_id'):
+                    # Group image ekhono jayni: image message tai pathao,
+                    # alada text na. Porer sob update ei caption e edit.
+                    resp = await client.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                        json={"chat_id": -1005837164302,
+                              "message_thread_id": 27,
+                              "photo": row['file_id'], "caption": caption})
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = {}
+                    if data.get('ok'):
+                        new_gid = data['result']['message_id']
+                        try:
+                            get_supabase().table('atlasbot_queue').update(
+                                {'group_message_id': new_gid}).eq(
+                                'id', qid).execute()
+                        except Exception:
+                            pass
+                        return
+                    print(f"queue group photo send q{qid} try{attempt}: "
+                          f"{data.get('description', resp.text[:120])}")
+                    await asyncio.sleep(1 + attempt)
+                else:
+                    break
     except Exception as e:
         print(f"queue group notify failed: {e}")
 
@@ -936,11 +991,11 @@ async def queue_claim_download(request: Request):
         _retry = int(row.get('retry_count') or 0)
         if _is_preread(row):
             asyncio.create_task(_queue_group_notify(
-                f"📖 {agent} Queue #{row['id']} নিলাম — page পড়ছি\n"
+                f"📖 {agent} claim koreche — page porche\n"
                 f"👤 {_who}"))
         else:
             asyncio.create_task(_queue_group_notify(
-                f"🤖 {agent} Queue #{row['id']} নিলাম — MCQ বানাচ্ছি\n"
+                f"🤖 {agent} claim koreche — MCQ banacche\n"
                 f"📋 Type: {PROMPT_DISPLAY_NAMES.get(row.get('prompt_type'), row.get('prompt_type'))}\n"
                 f"👤 {_who}" + (f"\n♻️ Retry {_retry}/3" if _retry else "")))
             for _pid in row.get('_cancelled_preread_ids') or []:
@@ -1089,30 +1144,28 @@ def _recover_stuck_rows():
     return requeued, failed
 
 async def _recover_notify(requeued, failed, agent="Muse-01"):
-    async with httpx.AsyncClient(timeout=30) as client:
-        for row in requeued:
-            await client.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={"chat_id": _RECOVER_GROUP_ID,
-                      "message_thread_id": _RECOVER_TOPIC_ID,
-                      "text": f"♻️ {agent} Queue #{row['id']} stuck ছিল — re-queue করা হয়েছে "
-                              f"(retry {row.get('retry_count')}/3), নতুন agent নেবে।"})
-        for row in failed:
-            if row.get('message_id'):
-                await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
-                    json={"chat_id": int(row['chat_id']),
-                          "message_id": int(row['message_id']),
-                          "caption": "❌ MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।",
-                          "reply_markup": {"inline_keyboard": [[
-                              {"text": "🔄 Send Again",
-                               "callback_data": f"genmcq_{row['prompt_type']}"}]]}})
-            await client.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={"chat_id": _RECOVER_GROUP_ID,
-                      "message_thread_id": _RECOVER_TOPIC_ID,
-                      "text": f"❌ {agent} Queue #{row['id']} failed — 3 retry-র পরও হয়নি, "
-                              f"student-কে old-style error দেওয়া হয়েছে।"})
+    """Recover update o eki image caption e edit, alada message na."""
+    for row in requeued:
+        await _queue_group_notify(
+            f"♻️ Queue #{row['id']} stuck chilo — re-queue kora hoyeche "
+            f"(retry {row.get('retry_count')}/3), notun agent claim korbe।")
+    for row in failed:
+        if row.get('message_id'):
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    await client.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
+                        json={"chat_id": int(row['chat_id']),
+                              "message_id": int(row['message_id']),
+                              "caption": "❌ MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।",
+                              "reply_markup": {"inline_keyboard": [[
+                                  {"text": "🔄 Send Again",
+                                   "callback_data": f"genmcq_{row['prompt_type']}"}]]}})
+            except Exception as e:
+                print(f"recover student caption q{row['id']}: {e}")
+        await _queue_group_notify(
+            f"❌ Queue #{row['id']} failed — 3 retry-r poro hoyni, "
+            f"student-ke error deowa hoyeche।")
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):

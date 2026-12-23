@@ -3033,12 +3033,10 @@ async def _start_preread(context, user, chat_id: int, file_id: str,
                     {'group_message_id': sent.message_id}).eq('id', qid).execute()
             except Exception:
                 pass
-        except Exception:
-            try:
-                await context.bot.send_message(chat_id=QUEUE_GROUP_ID,
-                                               text=caption, **kwargs)
-            except Exception as e:
-                log_error(f"preread group notify failed: {e}")
+        except Exception as e:
+            # Alada text message na (owner rule): image message na gele
+            # porer stage e server image pathiye caption e update debe.
+            log_error(f"preread group photo failed: {e}")
     except Exception as e:
         log_error(f"preread start failed: {e}")
 
@@ -3050,10 +3048,21 @@ async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id
     who = user.first_name or 'Student'
     if user.username:
         who += f" (@{user.username})"
-    caption = (f"📥 Queue #{qid} — নতুন MCQ request\n"
+    _claim_line = "⏳ Agent claim korbe"
+    try:
+        _r = get_supabase().table('atlasbot_queue').select(
+            'claimed_by,status,phase').eq('id', qid).limit(1).execute()
+        if _r.data and _r.data[0].get('claimed_by'):
+            _cb = _r.data[0]['claimed_by']
+            _claim_line = (f"🤖 Claim: {_cb}\n"
+                           f"📖 {_cb} claim koreche — page porche, "
+                           f"ekhon MCQ banabe")
+    except Exception:
+        pass
+    caption = (f"📥 Queue #{qid} — MCQ request\n"
                f"📋 Type: {type_label}\n"
                f"👤 {who}\n"
-               f"⏳ Agent কাজ শুরু করবে")
+               f"{_claim_line}")
     kwargs = {}
     if QUEUE_TOPIC_ID:
         kwargs['message_thread_id'] = QUEUE_TOPIC_ID
@@ -3076,11 +3085,9 @@ async def _notify_queue_group(context, qid: int, prompt_type: str, user, file_id
             except Exception:
                 pass
     except Exception as e:
+        # Alada text message na (owner rule), caption edit/photo retry
+        # server er porer stage update e hobe.
         log_error(f"queue group photo notify failed: {e}")
-        try:
-            await context.bot.send_message(chat_id=QUEUE_GROUP_ID, text=caption, **kwargs)
-        except Exception as e2:
-            log_error(f"queue group notify failed: {e2}")
 
 
 def _queue_status(qid: int) -> str:
@@ -3239,14 +3246,8 @@ async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
                 disable_notification=True)
         except Exception:
             pass
-        try:
-            await context.bot.send_message(
-                chat_id=QUEUE_GROUP_ID,
-                text=f"⚡ Cache hit — {type_label}, {len(mcqs)}টা MCQ instant "
-                     f"দেওয়া হয়েছে ({user.first_name or 'Student'})",
-                message_thread_id=QUEUE_TOPIC_ID)
-        except Exception:
-            pass
+        # Group update eki image caption e (cache cancel block niche
+        # caption edit kore), alada text message na.
         log(f"⚡ MCQ cache hit ({prompt_type}) user={user.id} quiz={quiz_id}")
         # Cache diyei MCQ hoye geche — eki image er preread ar dorkar nai,
         # pending/working jai hok cancel (duplicate pora bondho).
@@ -3256,12 +3257,17 @@ async def _deliver_cached_mcqs(query, context, user, prompt_type, type_label,
                                 'superseded by cache hit', user.id)
                 for _pid in ids or []:
                     try:
-                        await context.bot.send_message(
-                            chat_id=QUEUE_GROUP_ID,
-                            text=(f"📖🚫 Queue #{_pid} cancel — "
-                                  f"cache hit e MCQ instant deowa hoyeche, "
-                                  f"eki page 2 jon porbe na।"),
-                            message_thread_id=QUEUE_TOPIC_ID)
+                        _r = get_supabase().table('atlasbot_queue').select(
+                            'group_message_id').eq('id', _pid).limit(1).execute()
+                        _gid = _r.data[0].get('group_message_id') if _r.data else None
+                        if _gid:
+                            await context.bot.edit_message_caption(
+                                chat_id=QUEUE_GROUP_ID, message_id=_gid,
+                                caption=(f"📥 Queue #{_pid} — MCQ request\n"
+                                         f"📋 Type: {type_label}\n"
+                                         f"👤 {user.first_name or 'Student'}\n"
+                                         f"⚡ Cache theke instant {len(mcqs)}ta "
+                                         f"MCQ pathano hoyeche"))
                     except Exception:
                         pass
             asyncio.create_task(_cancel_preread_bg())

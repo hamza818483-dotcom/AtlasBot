@@ -154,3 +154,6 @@ Leader/follower nai (owner 2026-12-22): sobai sobar kaj alada, cache thakle inst
 
 
 OWNER NOTES RULE (2026-12-22): Image pora sesh hole notes 5 min ready thakbe, tarpor notes 24 ghonta joma thakbe. Type select na hole agent free, onno new request claim korte parbe. Type select hole notes diye je free agent age claim korbe sei druto MCQ banabe, reader er jonno wait nai. Hal chere dewa nai.
+
+## Group update: ektai image message, caption ei sob (owner 2026-12-23)
+Group topic 27 e proti Queue er jonno EKTA image message. Notun request, claim (kon account claim koreche shoho), page pora, MCQ banano, done, recover, fail — sob stage oi image er caption edit kore update hobe. Alada text message ekdom na, agent nijeo group e alada update message pathabe na. Caption e queue, type, user, claim account, status thakbe.
