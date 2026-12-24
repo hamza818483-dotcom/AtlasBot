@@ -1481,6 +1481,29 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    # LMS Forgot Password one-click: /start reset_<token> from the Send
+    # button. Confirming links this chat and the bot itself replies the
+    # 6-digit code here -- no prior Connect Telegram needed.
+    if context.args and context.args[0].startswith('reset_'):
+        reset_token = context.args[0][6:].strip()
+        code = None
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.post(
+                    "https://vkucxxghqtlzvnlrlkmh.supabase.co/functions/v1/telegram-password-reset",
+                    json={"action": "reset-confirm", "token": reset_token, "chatId": user_id},
+                )
+                if resp.status_code == 200 and resp.json().get("ok") is True:
+                    code = resp.json().get("code")
+        except Exception:
+            code = None
+        await update.message.reply_text(
+            f"🔐 ATLAS password reset code: {code}\n\nCode ta 10 minute er moddhe website e boshao. Tumi request na korle ignore koro, kawke code dio na."
+            if code else
+            "❌ Reset link ta expired ba bhul. Website er Forgot Password theke Telegram Number diye abar Send koro."
+        )
+        return
+
     if context.args and context.args[0].startswith('quiz_'):
         raw = context.args[0][5:]  # remove 'quiz_' prefix
         sender_id = 0
