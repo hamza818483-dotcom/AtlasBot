@@ -1103,24 +1103,27 @@ def _recover_stuck_rows():
                 pass
             continue
         retries = int(row.get('retry_count') or 0)
-        if retries >= 3:
-            u = (client.table('atlasbot_queue')
-                 .update({'status': 'failed',
-                          'done_at': datetime.now(timezone.utc).isoformat(),
-                          'error': 'MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।'})
-                 .eq('id', row['id']).eq('status', 'working')
-                 .eq('claimed_at', row['claimed_at']).execute())
-            if u.data:
-                failed.append(row)
-        else:
-            u = (client.table('atlasbot_queue')
-                 .update({'status': 'pending', 'claimed_at': None,
-                          'last_heartbeat_at': None,
-                          'retry_count': retries + 1})
-                 .eq('id', row['id']).eq('status', 'working')
-                 .eq('claimed_at', row['claimed_at']).execute())
-            if u.data:
-                requeued.append(u.data[0])
+        try:
+            if retries >= 3:
+                u = (client.table('atlasbot_queue')
+                     .update({'status': 'failed',
+                              'done_at': datetime.now(timezone.utc).isoformat(),
+                              'error': 'MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।'})
+                     .eq('id', row['id']).eq('status', 'working')
+                     .eq('claimed_at', row['claimed_at']).execute())
+                if u.data:
+                    failed.append(row)
+            else:
+                u = (client.table('atlasbot_queue')
+                     .update({'status': 'pending', 'claimed_at': None,
+                              'last_heartbeat_at': None,
+                              'retry_count': retries + 1})
+                     .eq('id', row['id']).eq('status', 'working')
+                     .eq('claimed_at', row['claimed_at']).execute())
+                if u.data:
+                    requeued.append(u.data[0])
+        except Exception as e:
+            print(f"recover row {row.get('id')} failed: {e}")
     # Read_done expire: type select na hole 5 min por job sesh,
     # notes cache e thake, pore select hole notun job notes pabe.
     try:
@@ -1179,7 +1182,16 @@ async def queue_recover(request: Request):
     if now - _RECOVER_LAST < 15:
         return {"skipped": True, "requeued": [], "failed": []}
     _RECOVER_LAST = now
-    requeued, failed = await _db(_recover_stuck_rows)
+    try:
+        requeued, failed = await _db(_recover_stuck_rows)
+    except Exception as e:
+        # DB permission/RLS bhanga thakle age bare 500 asto, karon bojha
+        # jeto na (2026-12-24: atlasbot_queue anon grant nai + RLS on,
+        # tai recover select 42501 diye 500 hoto; grant+RLS fix DB te).
+        import traceback; traceback.print_exc()
+        return JSONResponse(
+            {"error": "recover_failed", "detail": str(e)[:300]},
+            status_code=500)
     for row in requeued:
         queue_state.note_enqueued(row['id'])
     if requeued or failed:
