@@ -1451,6 +1451,34 @@ async def send_countdown(chat_id: int) -> None:
 # SECTION 13: COMMAND HANDLERS
 # ============================================================
 
+async def _tg_reset_send_poller():
+    """LMS Forgot Password direct sends: edge queues codes for linked
+    accounts, bot polls every 3s and sends them itself (no redirect,
+    no TELEGRAM_BOT_TOKEN secret needed in Supabase)."""
+    url = "https://vkucxxghqtlzvnlrlkmh.supabase.co/functions/v1/telegram-password-reset"
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(url, json={"action": "pending-sends", "botToken": BOT_TOKEN})
+                sends = resp.json().get("sends", []) if resp.status_code == 200 else []
+                done = []
+                for item in sends:
+                    try:
+                        await application.bot.send_message(
+                            chat_id=item["chatId"],
+                            text=(f"🔐 ATLAS password reset code: {item['code']}\n\n"
+                                  "Code ta 10 minute er moddhe website e boshao. "
+                                  "Tumi request na korle ignore koro, kawke code dio na."))
+                        done.append(item["id"])
+                    except Exception as e:
+                        log_error(f"tg reset send failed: {e}")
+                        done.append(item["id"])  # don't retry a blocked chat forever
+                if done:
+                    await client.post(url, json={"action": "pending-ack", "botToken": BOT_TOKEN, "ids": done})
+        except Exception:
+            pass
+        await asyncio.sleep(3)
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = get_user_info(update)
     user_id = user['user_id']
@@ -5579,6 +5607,7 @@ async def setup_bot() -> None:
     # cross_bot_watchdog_task disabled — cross-bot alerts not needed
     # asyncio.create_task(_supervised(cross_bot_watchdog_task, "cross_bot_watchdog_task"))
     asyncio.create_task(_supervised(checkin_scheduler, "checkin_scheduler"))
+    asyncio.create_task(_supervised(_tg_reset_send_poller, "tg_reset_send_poller"))
     log("✅ Bot setup complete!")
 
 # ============================================================
