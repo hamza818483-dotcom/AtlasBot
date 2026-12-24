@@ -1459,6 +1459,28 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     (await _db(create_user, user_id, first_name, user['username']))
 
     # v4.0: Share & Challenge deep link — /start quiz_<id> or /start quiz_<id>_c<sender_id>
+    # LMS Telegram link: /start link_<code> from atlascourses.com profile.
+    # Bot API cannot message a phone number; linking saves chat_id so
+    # password-reset codes can be sent to this chat later.
+    if context.args and context.args[0].startswith('link_'):
+        link_code = context.args[0][5:].strip()
+        ok = False
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.post(
+                    "https://vkucxxghqtlzvnlrlkmh.supabase.co/functions/v1/telegram-password-reset",
+                    json={"action": "link-confirm", "code": link_code, "chatId": user_id},
+                )
+                ok = resp.status_code == 200 and resp.json().get("ok") is True
+        except Exception:
+            ok = False
+        await update.message.reply_text(
+            "✅ Telegram link hoye geche! Ekhon password bhule gele atlascourses.com Forgot Password e Telegram Number dile ekhane code ashbe."
+            if ok else
+            "❌ Link code ta expired ba bhul. Website er Profile theke abar Connect Telegram e click koro."
+        )
+        return
+
     if context.args and context.args[0].startswith('quiz_'):
         raw = context.args[0][5:]  # remove 'quiz_' prefix
         sender_id = 0
