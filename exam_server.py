@@ -1068,40 +1068,11 @@ _RECOVER_TOPIC_ID = 27
 def _recover_stuck_rows():
     client = get_supabase()
     now = datetime.now(timezone.utc)
-    requeued, failed = [], []
-    # Early reading rescue (2026-12-26, Queue #61): student type select
-    # koreche kintu reader 35s eo notes finish dey nai — reading lock e
-    # 180s atke na rekhe generating pending requeue, je free agent age
-    # claim korbe sei image diye MCQ banabe (no reader wait). Atomic
-    # guard: status working + original claimed_at milei update hobe;
-    # purono reader pore notes finish dile claimed_by guard e 409 pabe.
-    try:
-        rescue_cutoff = (now - timedelta(seconds=35)).isoformat()
-        rr = (client.table('atlasbot_queue').select('*')
-              .eq('status', 'working').eq('phase', 'reading')
-              .neq('prompt_type', PREREAD_PROMPT_TYPE)
-              .lt('type_selected_at', rescue_cutoff)
-              .order('id').limit(10).execute())
-        for row in (rr.data or []):
-            try:
-                u = (client.table('atlasbot_queue').update({
-                    'status': 'pending', 'phase': 'generating',
-                    'claimed_at': None, 'claimed_by': None,
-                    'last_heartbeat_at': None, 'error': None,
-                    'retry_count': int(row.get('retry_count') or 0) + 1})
-                    .eq('id', row['id']).eq('status', 'working')
-                    .eq('phase', 'reading')
-                    .eq('claimed_at', row['claimed_at']).execute())
-                if u.data:
-                    requeued.append(u.data[0])
-            except Exception as e:
-                print(f"reading rescue row {row.get('id')} failed: {e}")
-    except Exception as e:
-        print(f"reading rescue failed: {e}")
     cutoff = (now - timedelta(seconds=180)).isoformat()
     r = (client.table('atlasbot_queue').select('*')
          .eq('status', 'working').lt('claimed_at', cutoff)
          .order('id').limit(10).execute())
+    requeued, failed = [], []
     for row in (r.data or []):
         if _is_preread(row) or row.get('phase') == 'reading':
             if not _is_preread(row):
@@ -1201,7 +1172,7 @@ async def _recover_notify(requeued, failed, agent="Muse-01"):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (working >180s; reading+type-selected >35s early rescue). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (working >180s from claim, last safety). Key-protected, throttled 15s."""
     import queue_state, time as _time
     global _RECOVER_LAST
     agent = _queue_agent(request.headers.get("x-queue-key", ""))
@@ -1338,7 +1309,7 @@ def _finish_mark_done(row, mcqs, save_cache=True):
         import threading
         threading.Thread(target=_cache_save, daemon=True).start()
     # Duplicate guard: claim snapshot er claimed_by milei done hobe —
-    # rescue/requeue er por onno agent nile purono reader done korte
+    # recover/requeue er por onno agent nile purono reader done korte
     # parbe na. Cache row te claimed_by 'cache'/'cache-broadcast'
     # snapshot ei thake, tai cache delivery bhangbe na.
     q = (client.table('atlasbot_queue')
@@ -1561,6 +1532,12 @@ async def queue_finish(request: Request):
             f"❌ {agent} Queue #{qid} failed — student-কে error দেওয়া হয়েছে।"))
         return {"ok": True, "id": qid, "status": "failed", "agent": agent}
 
+    # One-step finish (owner 2026-12-26): reader porar somoy type
+    # select hoye gele (prompt_type ar preread na, phase reading)
+    # reader nijei direct mcqs finish korte parbe — alada notes
+    # finish + abar generating claim er gap nai. claimed_by guard
+    # upore ache, tai onno agent er row finish hobe na. Type select
+    # na hole prompt_type preread thake, tokhon notes finish/read_done.
     _notes_raw = body.get('notes')
     if not _notes_raw:
         _raw = body.get('mcqs')

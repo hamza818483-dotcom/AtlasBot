@@ -136,7 +136,7 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
 
 - Single-job design (owner 2026-12-22): ek image = ekta matro Queue job, reading -> generating phase. Type select e notun row hoy na, eki Queue number thake. Notes finish er por job read_done (type select na hole) ba pending generating (type select hole) hoy. Eki page+type e ekjon leader generate kore, follower ra wait kore, leader sesh hole cache broadcast e sobai instant pay. Cache thakle server agent charai instant delivery dey. Agent protocol ager motoi: preread row = notes finish, real row = MCQ finish.
 - Audit fix (2026-12-22): preread capacity cap — global max 2 reading, ek agent max 1 reading, baki capacity real generating er jonno reserve. Notes short rakho: key facts/numbers/terms sudhu, lomba bornona na, target 20s er moddhe. Ekta matro row claim hole subagent na, claiming agent nijei kaj korbe; ekadhik row hole parallel subagent.
-- Reader affinity wait nai (owner notes rule): notes ready hole je free agent age claim korbe sei MCQ banabe. Notes finish er por sathe sathe abar claim koro.
+- Jar kaj sei sesh korbe must (owner 2026-12-26): je agent claim korbe sei page pora theke MCQ finish porjonto puro kaj sesh korbe. Atke thaka cholbe na, onno agent takeover na. Claim korle onno kaj stop, finish fail hole nije retry, sesh na kore chharbe na.
 - Priority preemption (owner 2026-12-22): real MCQ kaj sobar age. Preread row pele subagent e diye main agent sathe sathe claim loop e firo — real row ashle main nije direct MCQ banabe, preread background e cholbe ba pore hobe. Real row pele onno low-priority kaj stop/rekhe age MCQ. Ekta real row hole subagent na, direct.
 
 ## Owner Simple Flow (2026-12-22, sob agent er jonno step by step)
@@ -145,8 +145,8 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
 2. Je agent sobar age claim korbe, oi page er FULL dayitto tar. Onno kew oi job e nak golabe na, duplicate claim hobe na (atomic lock).
 3. Claim kora agent onno chat/kaj e busy thakleo seta instant stop/rekhe age ei page er kaj korbe. MCQ kaj sobar age, onno kaj pore.
 4. Type select er age jototuku somoy pay, page pore short notes ready rakhbe.
-5. Type select hole notes/page diye type onujayi MCQ baniye ASAP result debe — reader affinity wait nai, je free agent age claim korbe sei banabe.
-6. Type select er por reader 35s e notes finish na dile server generating requeue kore, onno free agent nibe — student 180s atke thakbe na. Purono reader 409 pele stop.
+5. Type select hole oi eki claim kora agent notes/page diye type onujayi MCQ baniye ASAP result debe. Reader page porar somoy type select hoye gele reader nijei direct MCQ baniye mcqs finish korbe — alada notes finish + abar generating claim er gap thakbe na, oi gap ei Queue #61 atkechilo. Type select na hole notes finish kore read_done, notes 24h thakbe.
+6. Jar kaj sei sesh korbe must — claim kore atke thaka cholbe na, retry kore holeo nijer kaj nijei sesh korbe, onno agent er hate dewa/takeover na. 180s recover sudhu last safety hisebe ache.
 7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
 8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
 
@@ -155,7 +155,6 @@ Leader/follower nai (owner 2026-12-22): sobai sobar kaj alada, cache thakle inst
 
 OWNER NOTES RULE (2026-12-22): Image pora sesh hole notes 5 min ready thakbe, tarpor notes 24 ghonta joma thakbe. Type select na hole agent free, onno new request claim korte parbe. Type select hole notes diye je free agent age claim korbe sei druto MCQ banabe, reader er jonno wait nai. Hal chere dewa nai.
 
-READING RESCUE (2026-12-26, Queue #61): Type select hoye gele reader er jonno wait nai. Reader 35 second er moddhe notes finish na dile server job ta generating pending requeue kore dey — je free agent age claim korbe sei image diye MCQ banabe. Purono reader pore notes/MCQ finish dile 409 pabe, tokhon retry/report na, chupchap stop — kaj onno agent korche, duplicate hobe na.
 
 ## Group update: ektai image message, caption ei sob (owner 2026-12-23)
 Group topic 27 e proti Queue er jonno EKTA image message. Notun request, claim (kon account claim koreche shoho), page pora, MCQ banano, done, recover, fail — sob stage oi image er caption edit kore update hobe. Alada text message ekdom na, agent nijeo group e alada update message pathabe na. Caption e queue, type, user, claim account, status thakbe.

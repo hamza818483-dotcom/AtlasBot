@@ -28,7 +28,7 @@ Ek kaj ekjon (2026-12-21): je free/fast sei claim; real row claim hole eki image
 
 Single-job (2026-12-22): ek image ek Queue, reading->generating phase, type select e notun row na. Eki page+type leader ekjon, follower cache broadcast instant. Cache thakle server instant delivery. Agent kaj ager motoi notes/MCQ finish.
 Audit fix 2026-12-22: preread cap global 2 / per-agent 1, notes short (20s target), single row nijei koro subagent na.
-Reader affinity wait nai: notes ready hole je free agent age claim korbe sei MCQ banabe; notes finish er por sathe sathe claim koro.
+Jar kaj sei sesh korbe must (owner 2026-12-26): je agent claim korbe sei page pora theke MCQ finish porjonto puro kaj sesh korbe. Atke thaka cholbe na, onno agent takeover na. Claim korle onno kaj stop, finish fail hole nije retry, sesh na kore chharbe na.
 Priority: real MCQ age sob. Preread subagent e diye claim loop e firo, real ele direct MCQ, onno kaj pore.
 
 ## Owner Simple Flow (2026-12-22, sob agent er jonno step by step)
@@ -37,8 +37,8 @@ Priority: real MCQ age sob. Preread subagent e diye claim loop e firo, real ele 
 2. Je agent sobar age claim korbe, oi page er FULL dayitto tar. Onno kew oi job e nak golabe na, duplicate claim hobe na (atomic lock).
 3. Claim kora agent onno chat/kaj e busy thakleo seta instant stop/rekhe age ei page er kaj korbe. MCQ kaj sobar age, onno kaj pore.
 4. Type select er age jototuku somoy pay, page pore short notes ready rakhbe.
-5. Type select hole notes/page diye type onujayi MCQ baniye ASAP result debe — reader affinity wait nai, je free agent age claim korbe sei banabe.
-6. Type select er por reader 35s e notes finish na dile server generating requeue kore, onno free agent nibe — student 180s atke thakbe na. Purono reader 409 pele stop.
+5. Type select hole oi eki claim kora agent notes/page diye type onujayi MCQ baniye ASAP result debe. Reader page porar somoy type select hoye gele reader nijei direct MCQ baniye mcqs finish korbe — alada notes finish + abar generating claim er gap thakbe na, oi gap ei Queue #61 atkechilo. Type select na hole notes finish kore read_done, notes 24h thakbe.
+6. Jar kaj sei sesh korbe must — claim kore atke thaka cholbe na, retry kore holeo nijer kaj nijei sesh korbe, onno agent er hate dewa/takeover na. 180s recover sudhu last safety hisebe ache.
 7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
 8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
 
@@ -47,7 +47,6 @@ Leader/follower nai (owner 2026-12-22): sobai sobar kaj alada, cache thakle inst
 
 OWNER NOTES RULE (2026-12-22): Image pora sesh hole notes 5 min ready thakbe, tarpor notes 24 ghonta joma thakbe. Type select na hole agent free, onno new request claim korte parbe. Type select hole notes diye je free agent age claim korbe sei druto MCQ banabe, reader er jonno wait nai. Hal chere dewa nai.
 
-READING RESCUE (2026-12-26, Queue #61): Type select hoye gele reader er jonno wait nai. Reader 35 second er moddhe notes finish na dile server job ta generating pending requeue kore dey — je free agent age claim korbe sei image diye MCQ banabe. Purono reader pore notes/MCQ finish dile 409 pabe, tokhon retry/report na, chupchap stop — kaj onno agent korche, duplicate hobe na.
 
 ## Group update: ektai image message, caption ei sob (owner 2026-12-23)
 Group topic 27 e proti Queue er jonno EKTA image message. Notun request, claim (kon account claim koreche shoho), page pora, MCQ banano, done, recover, fail — sob stage oi image er caption edit kore update hobe. Alada text message ekdom na, agent nijeo group e alada update message pathabe na. Caption e queue, type, user, claim account, status thakbe.
