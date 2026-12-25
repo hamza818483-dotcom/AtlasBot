@@ -662,7 +662,12 @@ def get_usage_report() -> List[Dict]:
         log_error(f"get_usage_report error: {e}")
         return []
 
+_SETTINGS_CACHE = {"data": None, "ts": 0}
+_SETTINGS_TTL = 600
 def get_setting(key: str, default: Any = None) -> Any:
+    now = time.time()
+    if _SETTINGS_CACHE["data"] is not None and now - _SETTINGS_CACHE["ts"] < _SETTINGS_TTL:
+        return _SETTINGS_CACHE["data"].get(key, default)
     try:
         client = get_supabase()
         result = client.table('settings').select('value').eq('key', key).execute()
@@ -674,6 +679,7 @@ def get_setting(key: str, default: Any = None) -> Any:
         return default
 
 def set_setting(key: str, value: Any) -> bool:
+    _SETTINGS_CACHE["data"] = None
     try:
         client = get_supabase()
         existing = client.table('settings').select('key').eq('key', key).execute()
@@ -692,6 +698,7 @@ def get_all_settings() -> Dict:
         settings = {}
         for row in (result.data or []):
             settings[row['key']] = row['value']
+        _SETTINGS_CACHE["data"] = settings; _SETTINGS_CACHE["ts"] = time.time()
         return settings
     except Exception as e:
         log_error(f"get_all_settings error: {e}")
@@ -888,7 +895,7 @@ def delete_mcq(quiz_id: str, user_id: int) -> bool:
 def get_user_mcqs(user_id: int) -> List[Dict]:
     try:
         client = get_supabase()
-        result = client.table('mcqs').select('*').eq('user_id', user_id).order('created_at', desc=True).execute()
+        result = client.table('mcqs').select('quiz_id,mcqs,source_type,prompt_type,image_file_id,chat_id,message_id,created_at').eq('user_id', user_id).order('created_at', desc=True).limit(50).execute()
         mcq_list = []
         for row in (result.data or []):
             mcqs = json.loads(row['mcqs']) if isinstance(row['mcqs'], str) else row['mcqs']
@@ -986,12 +993,12 @@ def get_all_bookmarks(user_id: int) -> List[Dict]:
     """v4.0: all bookmarks across all cache_ids for /bmexam."""
     try:
         client = get_supabase()
-        result = client.table('bookmarks').select('*').eq('user_id', user_id).order('created_at', desc=True).limit(500).execute()
+        result = client.table('bookmarks').select('question_data').eq('user_id', user_id).order('created_at', desc=True).limit(200).execute()
         rows = result.data
         if not rows:
             bk = get_supabase_backup()
             if bk:
-                result = bk.table('bookmarks').select('*').eq('user_id', user_id).order('created_at', desc=True).limit(500).execute()
+                result = bk.table('bookmarks').select('question_data').eq('user_id', user_id).order('created_at', desc=True).limit(200).execute()
                 rows = result.data
         out, seen = [], set()
         for row in (rows or []):
@@ -1015,7 +1022,7 @@ def delete_bookmark(user_id: int, cache_id: str, question_index: int) -> bool:
         return False
 
 _PROMPTS_CACHE = {"data": None, "ts": 0.0}
-_PROMPTS_CACHE_TTL = 300  # seconds
+_PROMPTS_CACHE_TTL = 3600  # seconds
 
 def get_prompts_from_db() -> Dict:
     now = time.time()
@@ -1023,7 +1030,7 @@ def get_prompts_from_db() -> Dict:
         return _PROMPTS_CACHE["data"]
     try:
         client = get_supabase()
-        result = client.table('prompts').select('*').execute()
+        result = client.table('prompts').select('prompt_key,prompt_name,prompt_text').execute()
         if result.data and len(result.data) > 0:
             prompts = dict(PROMPT_MAP)  # start from built-in defaults
             for row in result.data:
@@ -3198,8 +3205,8 @@ async def _queue_progress_task(message, qid: int, type_label: str) -> None:
         await message.edit_caption(caption=t)
     prog = asyncio.create_task(live_progress_task(_edit_cap, "Image", total_eta=12, type_label=type_label))
     try:
-        for i in range(360):  # max ~30 min at 5s fallback checks
-            await asyncio.sleep(5)
+        for i in range(120):  # max ~30 min at 5s fallback checks
+            await asyncio.sleep(15)
             if queue_state.progress_stopped(qid):
                 break
             status = await _db(_queue_status, qid)
