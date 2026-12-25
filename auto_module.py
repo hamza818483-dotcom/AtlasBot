@@ -242,8 +242,10 @@ async def _run_auto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         display, run_no, run_total = (m.group(3), m.group(1), m.group(2)) if m else (label, None, None)
         run_tag = f"রান {run_no}/{run_total} · " if run_no else ""
         stage_key = re.sub(r"[\d০-৯/]+.*$", "", label).strip()
-        if last_stage["v"] is not None and last_stage["v"] != stage_key:
+        if (last_stage["v"] is not None and last_stage["v"] != stage_key
+                and i > last_stage.get("i", 0)):
             completed.append(f"✅ {last_label['v']}")
+        last_stage["i"] = max(last_stage.get("i", 0), i)
         last_stage["v"] = stage_key
         last_label["v"] = html_lib.escape(label)
         now_t = time.time()
