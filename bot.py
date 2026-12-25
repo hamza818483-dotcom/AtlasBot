@@ -1731,6 +1731,13 @@ async def cmd_pdfc_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def cmd_pdfc_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data['pdfc_collecting'] = False
     context.user_data.pop('pdfc_imgs', None)
+    try:
+        from auto_module import request_cancel
+        if request_cancel(update.effective_chat.id):
+            await update.message.reply_text("🛑 /auto বন্ধ করা হচ্ছে...")
+            return
+    except Exception:
+        pass
     await update.message.reply_text("❌ Image collection বাতিল।")
 
 # ============================================================
@@ -5446,6 +5453,9 @@ async def register_handlers() -> None:
     application.add_handler(CommandHandler("tf", cmd_tf))
     application.add_handler(CommandHandler("done", cmd_pdfc_done))
     application.add_handler(CommandHandler("cancel", cmd_pdfc_cancel))
+    from auto_module import cmd_auto, cmd_chorchatoken
+    application.add_handler(CommandHandler("auto", cmd_auto))
+    application.add_handler(CommandHandler("chorchatoken", cmd_chorchatoken))
     application.add_handler(CommandHandler("atlas", cmd_atlas))
     application.add_handler(CommandHandler("txt", cmd_txt))
     from menu_module import cmd_menu
@@ -5533,6 +5543,8 @@ async def set_bot_commands() -> None:
             BotCommand("send", "📨 ব্রডকাস্ট"),
             BotCommand("log", "📋 এরর লগ"),
             BotCommand("error", "🚨 Latest error"),
+            BotCommand("auto", "🌐 Chorcha /auto scraping"),
+            BotCommand("chorchatoken", "🔑 Chorcha token save"),
         ]
         for attempt in range(3):
             try:

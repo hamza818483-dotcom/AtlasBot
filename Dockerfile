@@ -19,6 +19,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 
+# Chorcha /auto scraping: headless Chromium for Playwright
+# Browsers under /ms-playwright so non-root user 1000 can launch them.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
+
 COPY . .
 
 RUN mkdir -p data logs data/pdfs
