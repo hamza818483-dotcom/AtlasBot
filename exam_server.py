@@ -1068,11 +1068,40 @@ _RECOVER_TOPIC_ID = 27
 def _recover_stuck_rows():
     client = get_supabase()
     now = datetime.now(timezone.utc)
+    requeued, failed = [], []
+    # Early reading rescue (2026-12-26, Queue #61): student type select
+    # koreche kintu reader 35s eo notes finish dey nai — reading lock e
+    # 180s atke na rekhe generating pending requeue, je free agent age
+    # claim korbe sei image diye MCQ banabe (no reader wait). Atomic
+    # guard: status working + original claimed_at milei update hobe;
+    # purono reader pore notes finish dile claimed_by guard e 409 pabe.
+    try:
+        rescue_cutoff = (now - timedelta(seconds=35)).isoformat()
+        rr = (client.table('atlasbot_queue').select('*')
+              .eq('status', 'working').eq('phase', 'reading')
+              .neq('prompt_type', PREREAD_PROMPT_TYPE)
+              .lt('type_selected_at', rescue_cutoff)
+              .order('id').limit(10).execute())
+        for row in (rr.data or []):
+            try:
+                u = (client.table('atlasbot_queue').update({
+                    'status': 'pending', 'phase': 'generating',
+                    'claimed_at': None, 'claimed_by': None,
+                    'last_heartbeat_at': None, 'error': None,
+                    'retry_count': int(row.get('retry_count') or 0) + 1})
+                    .eq('id', row['id']).eq('status', 'working')
+                    .eq('phase', 'reading')
+                    .eq('claimed_at', row['claimed_at']).execute())
+                if u.data:
+                    requeued.append(u.data[0])
+            except Exception as e:
+                print(f"reading rescue row {row.get('id')} failed: {e}")
+    except Exception as e:
+        print(f"reading rescue failed: {e}")
     cutoff = (now - timedelta(seconds=180)).isoformat()
     r = (client.table('atlasbot_queue').select('*')
          .eq('status', 'working').lt('claimed_at', cutoff)
          .order('id').limit(10).execute())
-    requeued, failed = [], []
     for row in (r.data or []):
         if _is_preread(row) or row.get('phase') == 'reading':
             if not _is_preread(row):
@@ -1172,7 +1201,7 @@ async def _recover_notify(requeued, failed, agent="Muse-01"):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (working >180s from claim). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (working >180s; reading+type-selected >35s early rescue). Key-protected, throttled 15s."""
     import queue_state, time as _time
     global _RECOVER_LAST
     agent = _queue_agent(request.headers.get("x-queue-key", ""))
@@ -1308,11 +1337,18 @@ def _finish_mark_done(row, mcqs, save_cache=True):
                 print(f"queue finish cache save failed q{row.get('id')}: {e}")
         import threading
         threading.Thread(target=_cache_save, daemon=True).start()
-    u = (client.table('atlasbot_queue')
+    # Duplicate guard: claim snapshot er claimed_by milei done hobe —
+    # rescue/requeue er por onno agent nile purono reader done korte
+    # parbe na. Cache row te claimed_by 'cache'/'cache-broadcast'
+    # snapshot ei thake, tai cache delivery bhangbe na.
+    q = (client.table('atlasbot_queue')
          .update({'status': 'done', 'phase': 'done',
                   'mcq_count': len(mcqs),
                   'done_at': datetime.now(timezone.utc).isoformat()})
-         .eq('id', row['id']).eq('status', 'working').execute())
+         .eq('id', row['id']).eq('status', 'working'))
+    if row.get('claimed_by'):
+        q = q.eq('claimed_by', row['claimed_by'])
+    u = q.execute()
     if not u.data:
         return None, None, None
     _ut.join(timeout=10)
@@ -1456,18 +1492,27 @@ async def queue_finish(request: Request):
     if row.get('status') != 'working':
         return JSONResponse({"error": f"row is {row.get('status')}, not working"},
                             status_code=409)
+    # Duplicate guard (2026-12-26): row onno agent er claim e thakle
+    # purono reader/agent finish kore ultate parbe na — 409, stop.
+    # claimed_by faka legacy row ager motoi cholbe. Cache delivery
+    # server er bhetor diye jay, ei endpoint diye na, tai bhangbe na.
+    if row.get('claimed_by') and row['claimed_by'] != agent:
+        return JSONResponse(
+            {"error": "row claimed by another agent"}, status_code=409)
 
     if status == 'failed':
         err = str(body.get('error') or 'MCQ বানাতে সমস্যা হয়েছে, আবার চেষ্টা করুন।')
         reading = (_is_preread(row) or row.get('phase') == 'reading')
         if reading and not _is_preread(row):
             def _requeue_generating():
-                u = (get_supabase().table('atlasbot_queue')
+                q = (get_supabase().table('atlasbot_queue')
                      .update({'status': 'pending', 'phase': 'generating',
                               'claimed_at': None, 'claimed_by': None,
                               'error': None})
-                     .eq('id', qid).eq('status', 'working').execute())
-                return bool(u.data)
+                     .eq('id', qid).eq('status', 'working'))
+                if row.get('claimed_by'):
+                    q = q.eq('claimed_by', agent)
+                return bool(q.execute().data)
             if not await _db(_requeue_generating):
                 return JSONResponse({"error": "row no longer working"},
                                     status_code=409)
@@ -1480,12 +1525,14 @@ async def queue_finish(request: Request):
                     "agent": agent, "requeued": True}
 
         def _mark_failed():
-            u = (get_supabase().table('atlasbot_queue')
+            q = (get_supabase().table('atlasbot_queue')
                  .update({'status': 'failed', 'phase': 'failed',
                           'done_at': datetime.now(timezone.utc).isoformat(),
                           'error': err})
-                 .eq('id', qid).eq('status', 'working').execute())
-            return bool(u.data)
+                 .eq('id', qid).eq('status', 'working'))
+            if row.get('claimed_by'):
+                q = q.eq('claimed_by', agent)
+            return bool(q.execute().data)
 
         if not await _db(_mark_failed):
             return JSONResponse({"error": "row no longer working"}, status_code=409)
@@ -1558,10 +1605,12 @@ async def queue_finish(request: Request):
                        'claimed_at': datetime.now(timezone.utc).isoformat(),
                        'claimed_by': agent, 'error': None}
                 nxt = 'pending'
-            u = (get_supabase().table('atlasbot_queue').update(upd)
+            q = (get_supabase().table('atlasbot_queue').update(upd)
                  .eq('id', qid).eq('status', 'working')
-                 .eq('prompt_type', cur.get('prompt_type')).execute())
-            return nxt if u.data else None
+                 .eq('prompt_type', cur.get('prompt_type')))
+            if cur.get('claimed_by'):
+                q = q.eq('claimed_by', agent)
+            return nxt if q.execute().data else None
 
         nxt = await _db(_transition, row)
         if not nxt:
