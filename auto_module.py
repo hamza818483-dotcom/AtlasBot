@@ -316,10 +316,15 @@ async def _run_auto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                      + (f"\n({run_no}/{run_total})" if run_total > 1 else "")))
         sent_any["v"] = True
 
+    async def on_run_error(err_text, run_no, run_total):
+        _log_error(f"[/auto] {err_text}")
+        await context.bot.send_message(
+            chat_id=chat_id, text=f"❌ {err_text}\n⏭️ বাকি run চলতে থাকবে...")
+
     overall_timeout_s = 2700 * run_count
     try:
         await asyncio.wait_for(
-            run_auto_click_sequence(lines, progress_cb=progress, on_run_complete=on_run_complete),
+            run_auto_click_sequence(lines, progress_cb=progress, on_run_complete=on_run_complete, on_run_error=on_run_error),
             timeout=overall_timeout_s)
     except asyncio.TimeoutError:
         _log_error(f"[/auto] timed out after {overall_timeout_s}s ({run_count} run)")
