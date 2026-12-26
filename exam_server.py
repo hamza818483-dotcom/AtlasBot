@@ -591,6 +591,42 @@ def _cached_mcqs_for(file_unique_id, prompt_type):
     return None
 
 
+def _claim_history_append(row, entry):
+    """Claim audit history (2026-12-26, Queue #62): claimed_by/
+    claimed_at recover+reclaim e overwrite hoye prothom claimer hariye
+    jeto, tai ke atkechilo prove kora jeto na. Ekhon prottek claim/
+    requeue eki atomic update ei claim_history te append hoy,
+    first_claimed_by/at sudhu prothom claim e boshe. Audit claim flow
+    bodlay na — sudhu evidence rakhe."""
+    hist = row.get('claim_history')
+    if isinstance(hist, str):
+        try:
+            hist = json.loads(hist)
+        except Exception:
+            hist = []
+    if not isinstance(hist, list):
+        hist = []
+    return (hist + [entry])[-50:]
+
+
+def _claim_audit_fields(row, agent_name, now_iso, phase):
+    fields = {'claim_history': _claim_history_append(row, {
+        'agent': agent_name, 'at': now_iso, 'phase': phase,
+        'retry_count': int(row.get('retry_count') or 0)})}
+    if not row.get('first_claimed_by'):
+        fields['first_claimed_by'] = agent_name
+        fields['first_claimed_at'] = now_iso
+    return fields
+
+
+def _requeue_audit_fields(row, event='recover_requeue'):
+    return {'claim_history': _claim_history_append(row, {
+        'event': event,
+        'at': datetime.now(timezone.utc).isoformat(),
+        'previous_agent': row.get('claimed_by'),
+        'retry_count': int(row.get('retry_count') or 0)})}
+
+
 def _claim_one_queue_row(agent="Muse-01"):
     """Atomically claim one pending row, first-grab. Single-job design
     (owner 2026-12-22): ek image = ek job, reading -> generating phase.
@@ -705,12 +741,15 @@ def _claim_one_queue_row(agent="Muse-01"):
             cached = _cached_mcqs_for(row.get('file_unique_id'),
                                       row.get('prompt_type'))
         now_iso = datetime.now(timezone.utc).isoformat()
+        _phase = 'reading' if _is_preread(row) else 'generating'
+        _claimer = 'cache' if cached else agent
         u = (client.table('atlasbot_queue')
              .update({'status': 'working', 'last_heartbeat_at': now_iso,
                       'claimed_at': now_iso,
-                      'claimed_by': 'cache' if cached else agent,
-                      'phase': 'reading' if _is_preread(row)
-                               else 'generating'})
+                      'claimed_by': _claimer,
+                      'phase': _phase,
+                      **_claim_audit_fields(row, _claimer, now_iso,
+                                            _phase)})
              .eq('id', row['id']).eq('status', 'pending').execute())
         if u.data:
             claimed = u.data[0]
@@ -1082,7 +1121,8 @@ def _recover_stuck_rows():
                     u = (client.table('atlasbot_queue').update({
                         'status': 'pending', 'phase': 'generating',
                         'claimed_at': None, 'claimed_by': None,
-                        'retry_count': int(row.get('retry_count') or 0) + 1})
+                        'retry_count': int(row.get('retry_count') or 0) + 1,
+                        **_requeue_audit_fields(row)})
                         .eq('id', row['id']).eq('status', 'working')
                         .eq('claimed_at', row['claimed_at']).execute())
                     if u.data:
@@ -1117,7 +1157,8 @@ def _recover_stuck_rows():
                 u = (client.table('atlasbot_queue')
                      .update({'status': 'pending', 'claimed_at': None,
                               'last_heartbeat_at': None,
-                              'retry_count': retries + 1})
+                              'retry_count': retries + 1,
+                              **_requeue_audit_fields(row)})
                      .eq('id', row['id']).eq('status', 'working')
                      .eq('claimed_at', row['claimed_at']).execute())
                 if u.data:
@@ -1418,7 +1459,9 @@ async def _broadcast_followers(row, mcqs, agent):
                  .update({'status': 'working', 'phase': 'generating',
                           'claimed_by': 'cache-broadcast',
                           'claimed_at': now_iso,
-                          'last_heartbeat_at': now_iso})
+                          'last_heartbeat_at': now_iso,
+                          **_claim_audit_fields(f, 'cache-broadcast',
+                                                now_iso, 'generating')})
                  .eq('id', f['id']).eq('status', 'pending').execute())
             return u.data[0] if u.data else None
         try:
@@ -1479,7 +1522,9 @@ async def queue_finish(request: Request):
                 q = (get_supabase().table('atlasbot_queue')
                      .update({'status': 'pending', 'phase': 'generating',
                               'claimed_at': None, 'claimed_by': None,
-                              'error': None})
+                              'error': None,
+                              **_requeue_audit_fields(
+                                  row, 'reading_fail_requeue')})
                      .eq('id', qid).eq('status', 'working'))
                 if row.get('claimed_by'):
                     q = q.eq('claimed_by', agent)
