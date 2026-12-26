@@ -825,6 +825,9 @@ def _claim_shrink(image_bytes: bytes, max_dim: int = 1408, quality: int = 82) ->
     except Exception:
         return image_bytes
 
+_QUEUE_NOTIFY_LOCKS = {}
+
+
 async def _queue_group_notify(text: str):
     """Owner rule (2026-12-23): group topic 27 e EKTAl image message,
     tar caption ei sob stage edit hobe — claim account shoho. Alada
@@ -837,6 +840,18 @@ async def _queue_group_notify(text: str):
             print(f"queue group notify skipped, no queue id: {text[:80]}")
             return
         qid = int(m.group(1))
+        # Serialize stage edits per queue (Queue #63): claim/notes/done
+        # notify tasks race korle purono stage done caption overwrite
+        # korte pare. Lock e ekta kore edit, order thik thake.
+        _lock = _QUEUE_NOTIFY_LOCKS.setdefault(qid, asyncio.Lock())
+        async with _lock:
+            await _queue_group_notify_locked(qid, text)
+    except Exception as e:
+        print(f"queue group notify failed: {e}")
+
+
+async def _queue_group_notify_locked(qid: int, text: str):
+    try:
         row = {}
         try:
             r = get_supabase().table('atlasbot_queue').select(
@@ -1466,7 +1481,9 @@ async def _deliver_row_mcqs(row, mcqs, agent, group_text,
             asyncio.create_task(_pin())
         except Exception as e:
             print(f"queue deliver caption q{row['id']}: {e}")
-    asyncio.create_task(_queue_group_notify(group_text))
+    # Done update eki image caption ei edit hobe, alada message na;
+    # await kore order nishchit (lock shoho).
+    await _queue_group_notify(group_text)
     return quiz_id
 
 
@@ -1656,13 +1673,25 @@ async def queue_finish(request: Request):
                        'error': None}
                 nxt = 'read_done'
             else:
-                # Reader affinity: je poreche sei MCQ banabe, tai
-                # claimed_by reader e thake, claimed_at affinity
-                # window er shuru (12s, tarpor je free sei nibe).
-                upd = {'status': 'pending', 'phase': 'generating',
-                       'claimed_at': datetime.now(timezone.utc).isoformat(),
-                       'claimed_by': agent, 'error': None}
-                nxt = 'pending'
+                # SERVER-ENFORCED ONE-STEP (owner 2026-12-27, Queue
+                # #63): type select hoye geche, notes finish ele row
+                # pending te chere dewa hobe na — onno agent claim
+                # kore haat-bodol gap hobe na. Row working thakbe
+                # eki agent er kache, phase generating, response e
+                # next=mcq_now: agent sathe sathe eki row te MCQ
+                # finish pathabe. Agent chere gele 180s recover
+                # backstop ager motoi.
+                _now = datetime.now(timezone.utc).isoformat()
+                upd = {'status': 'working', 'phase': 'generating',
+                       'claimed_at': _now,
+                       'last_heartbeat_at': _now,
+                       'claimed_by': agent, 'error': None,
+                       'claim_history': _claim_history_append(cur, {
+                           'event': 'one_step_mcq_now', 'agent': agent,
+                           'at': _now,
+                           'retry_count': int(cur.get('retry_count')
+                                              or 0)})}
+                nxt = 'mcq_now'
             q = (get_supabase().table('atlasbot_queue').update(upd)
                  .eq('id', qid).eq('status', 'working')
                  .eq('prompt_type', cur.get('prompt_type')))
@@ -1679,13 +1708,18 @@ async def queue_finish(request: Request):
         if not nxt:
             return JSONResponse({"error": "row no longer working"},
                                 status_code=409)
-        if nxt == 'pending':
-            import queue_state as _qs5
-            _qs5.note_enqueued(int(qid))
+        if nxt == 'mcq_now':
             asyncio.create_task(_queue_group_notify(
                 f"📖✅ {agent} Queue #{qid} page pora sesh — ekhon "
-                f"MCQ banano hobe\n"
+                f"nijei MCQ banacche\n"
                 f"👤 {row.get('first_name') or 'Student'}"))
+            return {"ok": True, "id": qid, "status": "working",
+                    "next": "mcq_now", "agent": agent,
+                    "prompt_type": row.get('prompt_type'),
+                    "preread": True, "notes_chars": len(notes),
+                    "instruction": "Type select hoye geche. Row tumar "
+                    "kachei working ache — ekhoni eki id te MCQ "
+                    "finish pathao, chere dio na."}
         else:
             asyncio.create_task(_queue_group_notify(
                 f"📖✅ {agent} Queue #{qid} page pora sesh — notes "
