@@ -841,7 +841,8 @@ async def _queue_group_notify(text: str):
         try:
             r = get_supabase().table('atlasbot_queue').select(
                 'group_message_id,first_name,username,prompt_type,'
-                'claimed_by,file_id').eq('id', qid).limit(1).execute()
+                'claimed_by,file_id,first_claimed_by,claim_history,'
+                'retry_count,status').eq('id', qid).limit(1).execute()
             if r.data:
                 row = r.data[0]
         except Exception as e:
@@ -855,7 +856,42 @@ async def _queue_group_notify(text: str):
         if type_label and row.get('prompt_type') != 'preread':
             lines.append(f"📋 Type: {type_label}")
         lines.append(f"👤 {who}")
-        if row.get('claimed_by') and row['claimed_by'] not in (
+        # Claim audit caption (2026-12-26, Queue #62): normal
+        # single-claim job e caption ager motoi simple. Sudhu
+        # recover/retry hole prothom claimer caption eo theke jabe,
+        # overwrite hoye hariye jabe na; done hole finisher line.
+        _hist = row.get('claim_history')
+        if isinstance(_hist, str):
+            try:
+                _hist = json.loads(_hist)
+            except Exception:
+                _hist = []
+        if not isinstance(_hist, list):
+            _hist = []
+        _first = row.get('first_claimed_by')
+        if not _first:
+            for _e in _hist:
+                if isinstance(_e, dict) and _e.get('agent'):
+                    _first = _e['agent']
+                    break
+        _recovered = bool(
+            int(row.get('retry_count') or 0) > 0
+            or any(isinstance(_e, dict)
+                   and str(_e.get('event') or '').endswith('_requeue')
+                   for _e in _hist)
+            or (_first and row.get('claimed_by')
+                and _first != row['claimed_by']))
+        if _recovered and _first:
+            lines.append(
+                f"🕘 Prothom claim: {_first} (atke chilo, recover)")
+            if row.get('status') == 'done' and row.get('claimed_by'):
+                lines.append(
+                    f"✅ Sesh koreche: {row['claimed_by']}")
+            elif row.get('claimed_by'):
+                lines.append(f"🤖 Pore claim: {row['claimed_by']}")
+            else:
+                lines.append("🤖 Pore claim: opekkha...")
+        elif row.get('claimed_by') and row['claimed_by'] not in (
                 'cache', 'cache-broadcast'):
             lines.append(f"🤖 Claim: {row['claimed_by']}")
         lines.append(text)

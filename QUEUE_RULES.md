@@ -147,7 +147,7 @@ Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target
 4. Type select er age jototuku somoy pay, page pore short notes ready rakhbe.
 5. Type select hole oi eki claim kora agent notes/page diye type onujayi MCQ baniye ASAP result debe. Reader page porar somoy type select hoye gele reader nijei direct MCQ baniye mcqs finish korbe — alada notes finish + abar generating claim er gap thakbe na, oi gap ei Queue #61 atkechilo. Type select na hole notes finish kore read_done, notes 24h thakbe.
 6. Jar kaj sei sesh korbe must — claim kore atke thaka cholbe na, retry kore holeo nijer kaj nijei sesh korbe, onno agent er hate dewa/takeover na. 180s recover sudhu last safety hisebe ache.
-   - Claim audit (2026-12-26, Queue #62): server prottek claim `claim_history` te ar prothom claimer `first_claimed_by/at` te rekhe dey, recover requeue o history te thake — tai ke claim kore atkechilo pore prove kora jabe, claimed_by overwrite holeo evidence hariye jabe na.
+   - Claim audit (2026-12-26, Queue #62): server prottek claim `claim_history` te ar prothom claimer `first_claimed_by/at` te rekhe dey, recover requeue o history te thake — tai ke claim kore atkechilo pore prove kora jabe, claimed_by overwrite holeo evidence hariye jabe na. Group caption eo sudhu recover/retry hole "Prothom claim: Muse-XX (atke chilo, recover)" + pore claim/done hole "Sesh koreche: Muse-YY" line thakbe; normal single-claim job e caption ager motoi simple, alada message na.
 7. Ek agent ek page nile onno agent onno page nibe parallel. Keu karo jonno wait na, serial na.
 8. Kaj sesh hole group e done update + timing report: Queue #N, dhora Xs, MCQ Ys, mot Zs.
 
