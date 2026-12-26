@@ -718,21 +718,28 @@ def _claim_one_queue_row(agent="Muse-01"):
                     pass
                 continue
         else:
-            # Reader affinity (owner 2026-12-22): je page poreche sei
-            # MCQ banabe. Notes finish/type select er por 8s sudhu
-            # reader claim korte parbe; 12s e reader na ele je free sei nibe
-            # jate kaj atke na thake.
+            # STRICT READER RESERVE (owner 2026-12-27): generating
+            # phase e type select hoye thakle claim sudhu notes-reader
+            # agent er jonno reserve — je claim koreche sei full sesh
+            # korbe, haat-bodol na. Onno agent nite parbe sudhu reader
+            # lease (180s, recover backstop) sesh hole. Cache hit hole
+            # reserve lage na, instant delivery sobar age.
             _reader = row.get('claimed_by')
-            if _reader and _reader != agent and row.get('claimed_at'):
+            if (_reader and _reader != agent
+                    and _reader not in ('cache', 'cache-broadcast')
+                    and row.get('phase') == 'generating'
+                    and row.get('claimed_at')):
                 try:
                     _age = (datetime.now(timezone.utc) - datetime.fromisoformat(
                         str(row['claimed_at']).replace('Z', '+00:00'))
                         ).total_seconds()
                 except Exception:
-                    _age = 99
-                if False:  # affinity wait off: notes ready, je free sei claim
-                    reserved = True
-                    continue
+                    _age = 999
+                if _age < 180:
+                    if not _cached_mcqs_for(row.get('file_unique_id'),
+                                            row.get('prompt_type')):
+                        reserved = True
+                        continue
         if not _rr_assigned(row, agent):
             reserved = True
             continue
@@ -1110,6 +1117,20 @@ async def queue_claim_download(request: Request):
         out = {k: row.get(k) for k in keep}
         out['is_preread'] = _is_preread(row)
         out['preread_notes'] = preread_notes
+        # STRICT instruction (owner 2026-12-27): claim manei full
+        # dayitto, deadline target 60s, next step clear.
+        out['finish_deadline_seconds'] = 60
+        if out['is_preread']:
+            out['next'] = 'read_notes'
+            out['instruction'] = ('Page poro, short notes finish pathao. '
+                                  'Type select hoye gele response e '
+                                  'next=mcq_now asbe — tokhon nijei MCQ '
+                                  'finish, chere dio na.')
+        else:
+            out['next'] = 'mcq_now'
+            out['instruction'] = ('Ekhoni MCQ baniye eki id te finish '
+                                  'pathao. Je claim koreche sei full '
+                                  'sesh korbe, haat-bodol na.')
         # Caption usage numbers stashed by bot at enqueue (speed: deliver
         # needs no usage SQL query; absent -> deliver falls back).
         usage = queue_state.get_usage(row['id'])
