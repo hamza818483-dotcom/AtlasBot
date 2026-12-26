@@ -619,12 +619,69 @@ def _claim_audit_fields(row, agent_name, now_iso, phase):
     return fields
 
 
+def _strike_applies(row):
+    """Agent abandon strike (owner strict, 2026-12-27, Queue #64):
+    type select hoye thaka working row 180s recover hole claimer
+    kaj chere diyeche — mcq_now peyeo hok ba na peye. Preread
+    optional, strike na. Cache claim agent na, strike na."""
+    return (not _is_preread(row)
+            and row.get('claimed_by')
+            and row.get('claimed_by') not in ('cache', 'cache-broadcast'))
+
+
 def _requeue_audit_fields(row, event='recover_requeue'):
-    return {'claim_history': _claim_history_append(row, {
+    entry = {
         'event': event,
         'at': datetime.now(timezone.utc).isoformat(),
         'previous_agent': row.get('claimed_by'),
-        'retry_count': int(row.get('retry_count') or 0)})}
+        'retry_count': int(row.get('retry_count') or 0)}
+    if _strike_applies(row):
+        entry['strike_agent'] = row.get('claimed_by')
+        entry['strike_until'] = (
+            datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    return {'claim_history': _claim_history_append(row, entry)}
+
+
+def _record_agent_strike(row):
+    """Strike DB record: 30 minute reading/preread claim bondho,
+    generating (recover howa) job nite parbe jate kaj atke na
+    thake. Fail hole claim/recover atkabe na (best effort)."""
+    if not _strike_applies(row):
+        return
+    agent = row['claimed_by']
+    try:
+        client = get_supabase()
+        cur = (client.table('atlasbot_agent_strikes')
+               .select('strike_count').eq('agent', agent)
+               .limit(1).execute())
+        count = int(cur.data[0]['strike_count']) + 1 if cur.data else 1
+        client.table('atlasbot_agent_strikes').upsert({
+            'agent': agent,
+            'strike_until': (datetime.now(timezone.utc)
+                             + timedelta(minutes=30)).isoformat(),
+            'strike_count': count,
+            'last_queue_id': row.get('id'),
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+        }, on_conflict='agent').execute()
+        print(f"agent strike: {agent} q{row.get('id')} count {count}")
+    except Exception as e:
+        print(f"agent strike record failed {agent}: {e}")
+
+
+def _agent_struck(agent):
+    """Strike cholche kina. Table/DB problem hole fail-open —
+    strike check er jonno claim kokhono atkabe na."""
+    try:
+        r = (get_supabase().table('atlasbot_agent_strikes')
+             .select('strike_until').eq('agent', agent)
+             .limit(1).execute())
+        if not r.data:
+            return False
+        until = datetime.fromisoformat(
+            str(r.data[0]['strike_until']).replace('Z', '+00:00'))
+        return until > datetime.now(timezone.utc)
+    except Exception:
+        return False
 
 
 def _claim_one_queue_row(agent="Muse-01"):
@@ -672,7 +729,18 @@ def _claim_one_queue_row(agent="Muse-01"):
     except Exception:
         pass
     reserved = False
+    # Strike thakle ei agent reading/preread claim pabe na 30 min —
+    # unreliable agent notun page dhore atke rakhte parbe na. Kintu
+    # generating (recover howa) job nite parbe, kaj atke thakbe na.
+    # Cache hit hole agent er kaj nai, instant delivery cholbe.
+    _struck = _agent_struck(agent)
     for row in ordered:
+        if _struck and (_is_preread(row)
+                        or row.get('phase') == 'reading'):
+            if _is_preread(row) or not _cached_mcqs_for(
+                    row.get('file_unique_id'), row.get('prompt_type')):
+                reserved = True
+                continue
         others = [o for o in others_by_file.get(
             row.get('file_unique_id'), []) if o['id'] != row['id']]
         if _is_preread(row):
@@ -916,6 +984,12 @@ async def _queue_group_notify_locked(qid: int, text: str):
         elif row.get('claimed_by') and row['claimed_by'] not in (
                 'cache', 'cache-broadcast'):
             lines.append(f"🤖 Claim: {row['claimed_by']}")
+        for _e in _hist:
+            if isinstance(_e, dict) and _e.get('strike_agent'):
+                lines.append(
+                    f"⚠️ Strike: {_e['strike_agent']} "
+                    "(30 min reading claim bondho)")
+                break
         lines.append(text)
         caption = "\n".join(lines)[:1024]
         gid = row.get('group_message_id')
@@ -1198,6 +1272,7 @@ def _recover_stuck_rows():
                         .eq('id', row['id']).eq('status', 'working')
                         .eq('claimed_at', row['claimed_at']).execute())
                     if u.data:
+                        _record_agent_strike(row)
                         requeued.append(u.data[0])
                 except Exception:
                     pass
@@ -1224,6 +1299,7 @@ def _recover_stuck_rows():
                      .eq('id', row['id']).eq('status', 'working')
                      .eq('claimed_at', row['claimed_at']).execute())
                 if u.data:
+                    _record_agent_strike(row)
                     failed.append(row)
             else:
                 u = (client.table('atlasbot_queue')
@@ -1234,6 +1310,7 @@ def _recover_stuck_rows():
                      .eq('id', row['id']).eq('status', 'working')
                      .eq('claimed_at', row['claimed_at']).execute())
                 if u.data:
+                    _record_agent_strike(row)
                     requeued.append(u.data[0])
         except Exception as e:
             print(f"recover row {row.get('id')} failed: {e}")
