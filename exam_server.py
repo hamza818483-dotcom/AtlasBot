@@ -621,7 +621,7 @@ def _claim_audit_fields(row, agent_name, now_iso, phase):
 
 def _strike_applies(row):
     """Agent abandon strike (owner strict, 2026-12-27, Queue #64):
-    type select hoye thaka working row 180s recover hole claimer
+    type select hoye thaka working row 75s recover hole claimer
     kaj chere diyeche — mcq_now peyeo hok ba na peye. Preread
     optional, strike na. Cache claim agent na, strike na."""
     return (not _is_preread(row)
@@ -790,7 +790,7 @@ def _claim_one_queue_row(agent="Muse-01"):
             # phase e type select hoye thakle claim sudhu notes-reader
             # agent er jonno reserve — je claim koreche sei full sesh
             # korbe, haat-bodol na. Onno agent nite parbe sudhu reader
-            # lease (180s, recover backstop) sesh hole. Cache hit hole
+            # lease (75s, recover backstop) sesh hole. Cache hit hole
             # reserve lage na, instant delivery sobar age.
             _reader = row.get('claimed_by')
             if (_reader and _reader != agent
@@ -803,7 +803,7 @@ def _claim_one_queue_row(agent="Muse-01"):
                         ).total_seconds()
                 except Exception:
                     _age = 999
-                if _age < 180:
+                if _age < 75:
                     if not _cached_mcqs_for(row.get('file_unique_id'),
                                             row.get('prompt_type')):
                         reserved = True
@@ -1250,15 +1250,33 @@ _RECOVER_LAST = 0.0
 _RECOVER_GROUP_ID = -1005837164302
 _RECOVER_TOPIC_ID = 27
 
+# Lease (owner 2026-12-30, Queue #66 231s): type-selected working
+# row 75s (finish deadline 60s + margin) — claimer atke gele student
+# 180s wait korbe na. Preread/no-type reading 90s (student wait kore
+# na, notes target 20s). Reader-reserve o 75s, recover er sathe match.
+LEASE_TYPE_SELECTED_S = 75
+LEASE_PREREAD_S = 90
+
 def _recover_stuck_rows():
     client = get_supabase()
     now = datetime.now(timezone.utc)
-    cutoff = (now - timedelta(seconds=180)).isoformat()
+    cutoff = (now - timedelta(seconds=LEASE_TYPE_SELECTED_S)).isoformat()
     r = (client.table('atlasbot_queue').select('*')
          .eq('status', 'working').lt('claimed_at', cutoff)
          .order('id').limit(10).execute())
     requeued, failed = [], []
     for row in (r.data or []):
+        # Preread/no-type row er lease 90s: 75-90s boyos hole ekhono
+        # claimer er somoy ache, recover na.
+        if _is_preread(row) or not row.get('type_selected_at'):
+            try:
+                _age = (now - datetime.fromisoformat(
+                    str(row['claimed_at']).replace('Z', '+00:00'))
+                    ).total_seconds()
+            except Exception:
+                _age = 999
+            if _age < LEASE_PREREAD_S:
+                continue
         if _is_preread(row) or row.get('phase') == 'reading':
             if not _is_preread(row):
                 # Pora stuck, kintu student type select kore wait
@@ -1362,7 +1380,7 @@ async def _recover_notify(requeued, failed, agent="Muse-01"):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (working >180s from claim, last safety). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (type-selected >75s, preread >90s from claim, last safety). Key-protected, throttled 15s."""
     import queue_state, time as _time
     global _RECOVER_LAST
     agent = _queue_agent(request.headers.get("x-queue-key", ""))
@@ -1777,7 +1795,7 @@ async def queue_finish(request: Request):
                 # kore haat-bodol gap hobe na. Row working thakbe
                 # eki agent er kache, phase generating, response e
                 # next=mcq_now: agent sathe sathe eki row te MCQ
-                # finish pathabe. Agent chere gele 180s recover
+                # finish pathabe. Agent chere gele 75s recover
                 # backstop ager motoi.
                 _now = datetime.now(timezone.utc).isoformat()
                 upd = {'status': 'working', 'phase': 'generating',
