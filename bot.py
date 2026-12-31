@@ -1458,33 +1458,46 @@ async def send_countdown(chat_id: int) -> None:
 # SECTION 13: COMMAND HANDLERS
 # ============================================================
 
-async def _tg_reset_send_poller():
-    """LMS Forgot Password direct sends: edge queues codes for linked
-    accounts, bot polls every 3s and sends them itself (no redirect,
-    no TELEGRAM_BOT_TOKEN secret needed in Supabase)."""
+_tg_reset_wake_lock = None
+_tg_reset_last_wake = 0.0
+
+async def _tg_reset_send_once():
+    """Event-driven: edge wakes bot only when an OTP is queued.
+    One pending-sends call per wake, no polling loop."""
     url = "https://vkucxxghqtlzvnlrlkmh.supabase.co/functions/v1/telegram-password-reset"
-    while True:
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                resp = await client.post(url, json={"action": "pending-sends", "botToken": BOT_TOKEN})
-                sends = resp.json().get("sends", []) if resp.status_code == 200 else []
-                done = []
-                for item in sends:
-                    try:
-                        await application.bot.send_message(
-                            chat_id=item["chatId"],
-                            text=(f"🔐 ATLAS password reset code: {item['code']}\n\n"
-                                  "Code ta 10 minute er moddhe website e boshao. "
-                                  "Tumi request na korle ignore koro, kawke code dio na."))
-                        done.append(item["id"])
-                    except Exception as e:
-                        log_error(f"tg reset send failed: {e}")
-                        done.append(item["id"])  # don't retry a blocked chat forever
-                if done:
-                    await client.post(url, json={"action": "pending-ack", "botToken": BOT_TOKEN, "ids": done})
-        except Exception:
-            pass
-        await asyncio.sleep(3)
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(url, json={"action": "pending-sends", "botToken": BOT_TOKEN})
+            sends = resp.json().get("sends", []) if resp.status_code == 200 else []
+            done = []
+            for item in sends:
+                try:
+                    await application.bot.send_message(
+                        chat_id=item["chatId"],
+                        text=(f"🔐 ATLAS password reset code: {item['code']}\n\n"
+                              "Code ta 10 minute er moddhe website e boshao. "
+                              "Tumi request na korle ignore koro, kawke code dio na."))
+                    done.append(item["id"])
+                except Exception as e:
+                    log_error(f"tg reset send failed: {e}")
+                    done.append(item["id"])
+            if done:
+                await client.post(url, json={"action": "pending-ack", "botToken": BOT_TOKEN, "ids": done})
+    except Exception as e:
+        log_error(f"tg reset wake failed: {e}")
+
+async def _tg_reset_wake():
+    """Coalesce wakes: at most one pending-sends call per 2s."""
+    global _tg_reset_wake_lock, _tg_reset_last_wake
+    import time as _time
+    if _tg_reset_wake_lock is None:
+        _tg_reset_wake_lock = asyncio.Lock()
+    async with _tg_reset_wake_lock:
+        wait = 2.0 - (_time.monotonic() - _tg_reset_last_wake)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _tg_reset_last_wake = _time.monotonic()
+        await _tg_reset_send_once()
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = get_user_info(update)
@@ -5626,7 +5639,7 @@ async def setup_bot() -> None:
     # cross_bot_watchdog_task disabled — cross-bot alerts not needed
     # asyncio.create_task(_supervised(cross_bot_watchdog_task, "cross_bot_watchdog_task"))
     asyncio.create_task(_supervised(checkin_scheduler, "checkin_scheduler"))
-    asyncio.create_task(_supervised(_tg_reset_send_poller, "tg_reset_send_poller"))
+    asyncio.create_task(_tg_reset_wake())  # one startup drain, then event-driven wakes only
     log("✅ Bot setup complete!")
 
 # ============================================================
@@ -5648,6 +5661,14 @@ def setup_webhook_route(fastapi_app):
         if data and application and _bot_loop:
             update = Update.de_json(data, application.bot)
             asyncio.run_coroutine_threadsafe(application.process_update(update), _bot_loop)
+        return PlainTextResponse('OK')
+
+    @fastapi_app.post('/tg-reset-wake')
+    async def tg_reset_wake(request: Request):
+        # Edge calls this only when a reset OTP is queued. No code/chat
+        # data in the request; bot fetches via bot-token-proven edge call.
+        if _bot_loop:
+            asyncio.run_coroutine_threadsafe(_tg_reset_wake(), _bot_loop)
         return PlainTextResponse('OK')
 
     @fastapi_app.post('/webhook/{token}')
