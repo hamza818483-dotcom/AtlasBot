@@ -1099,6 +1099,10 @@ async def queue_claim_download(request: Request):
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            # Faka claim ei recover check: stuck row thakle requeue
+            # hoye ekhoni claimable hobe, alada recover call er wait na.
+            if await _maybe_recover_on_empty(agent):
+                break
             return {"row": None, "rows": []}
         await asyncio.to_thread(queue_state.wait_pending, remaining)
     rows = []
@@ -1154,7 +1158,21 @@ async def queue_claim_download(request: Request):
                 continue
             rows.append(row)
     if not rows:
-        return {"row": None, "rows": []}
+        # Pending chilo kintu claimable row nai (reserved/stuck) —
+        # throttled recover check, requeue hole ekbar claim retry.
+        if await _maybe_recover_on_empty(agent):
+            row, _res = await _db(_claim_one_queue_row, agent)
+            if row:
+                queue_state.note_left_pending(row['id'])
+                if row.get('_cached_mcqs'):
+                    asyncio.create_task(_deliver_row_mcqs(
+                        row, row['_cached_mcqs'], agent,
+                        f"⚡ Queue #{row['id']} cache theke instant MCQ "
+                        f"deowa hoyeche\n👤 {row.get('first_name') or 'Student'}"))
+                else:
+                    rows.append(row)
+        if not rows:
+            return {"row": None, "rows": []}
     for row in rows:
         _who = row.get('first_name') or 'Student'
         if row.get('username'):
@@ -1256,6 +1274,62 @@ _RECOVER_TOPIC_ID = 27
 # na, notes target 20s). Reader-reserve o 75s, recover er sathe match.
 LEASE_TYPE_SELECTED_S = 75
 LEASE_PREREAD_S = 90
+# Type-select grace (owner approved 2026-12-31): student deri kore type
+# select korle reader tokhono page porche — claimed_at purano holeo
+# type select er ontoto 30s recover row steal korbe na, alive reader
+# nijei one-step MCQ finish korar somoy pabe.
+TYPE_SELECT_GRACE_S = 30
+
+def _parse_ts(value):
+    try:
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except Exception:
+        return None
+
+def _recover_eligible(row, now):
+    """Working row recover hobe kina. Lease: type-selected 75s,
+    preread/no-type 90s (claimed_at theke). Type select er 30s grace:
+    oi somoy recover na, alive reader er kaj kere newa hobe na."""
+    claimed = _parse_ts(row.get('claimed_at'))
+    if claimed is None:
+        return False
+    age = (now - claimed).total_seconds()
+    lease = (LEASE_PREREAD_S
+             if (_is_preread(row) or not row.get('type_selected_at'))
+             else LEASE_TYPE_SELECTED_S)
+    if age < lease:
+        return False
+    type_at = _parse_ts(row.get('type_selected_at'))
+    if type_at is not None and (now - type_at).total_seconds() < TYPE_SELECT_GRACE_S:
+        return False
+    return True
+
+async def _maybe_recover_on_empty(agent):
+    """Claim faka ele throttled recover check (owner approved
+    2026-12-31, Queue #67: lease 75s holeo recover call deri te
+    ~85s legechilo). /recover endpoint er eki 15s throttle share
+    kore, tai DB check server-wide max ekbar/15s. Requeue hole
+    caller sathe sathe claim retry kore — stuck row deri na.
+    Returns requeued rows list (faka hole [])."""
+    import queue_state, time as _time
+    global _RECOVER_LAST
+    now_mono = _time.monotonic()
+    if now_mono - _RECOVER_LAST < 15:
+        return []
+    _RECOVER_LAST = now_mono
+    try:
+        requeued, failed = await _db(_recover_stuck_rows)
+    except Exception as e:
+        print(f"claim-empty recover check failed: {e}")
+        return []
+    for row in requeued:
+        queue_state.note_enqueued(row['id'])
+    if requeued or failed:
+        try:
+            await _recover_notify(requeued, failed, agent)
+        except Exception as e:
+            print(f"claim-empty recover notify failed: {e}")
+    return requeued
 
 def _recover_stuck_rows():
     client = get_supabase()
@@ -1266,17 +1340,10 @@ def _recover_stuck_rows():
          .order('id').limit(10).execute())
     requeued, failed = [], []
     for row in (r.data or []):
-        # Preread/no-type row er lease 90s: 75-90s boyos hole ekhono
-        # claimer er somoy ache, recover na.
-        if _is_preread(row) or not row.get('type_selected_at'):
-            try:
-                _age = (now - datetime.fromisoformat(
-                    str(row['claimed_at']).replace('Z', '+00:00'))
-                    ).total_seconds()
-            except Exception:
-                _age = 999
-            if _age < LEASE_PREREAD_S:
-                continue
+        # Lease + type-select grace: preread/no-type 90s, type-selected
+        # 75s, ar type select er 30s grace e alive reader steal na.
+        if not _recover_eligible(row, now):
+            continue
         if _is_preread(row) or row.get('phase') == 'reading':
             if not _is_preread(row):
                 # Pora stuck, kintu student type select kore wait
@@ -1833,9 +1900,11 @@ async def queue_finish(request: Request):
                     "next": "mcq_now", "agent": agent,
                     "prompt_type": row.get('prompt_type'),
                     "preread": True, "notes_chars": len(notes),
+                    "finish_deadline_seconds": 60,
                     "instruction": "Type select hoye geche. Row tumar "
-                    "kachei working ache — ekhoni eki id te MCQ "
-                    "finish pathao, chere dio na."}
+                    "kachei working ache — 60 second er moddhe eki id "
+                    "te MCQ finish pathao, chere dio na. Je claim "
+                    "koreche sei full sesh korbe, haat-bodol na."}
         else:
             asyncio.create_task(_queue_group_notify(
                 f"📖✅ {agent} Queue #{qid} page pora sesh — notes "
