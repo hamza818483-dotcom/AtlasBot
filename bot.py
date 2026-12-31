@@ -1482,9 +1482,11 @@ async def _tg_reset_send_once():
                 try:
                     await application.bot.send_message(
                         chat_id=item["chatId"],
-                        text=(f"🔐 ATLAS password reset code: {item['code']}\n\n"
-                              "Code ta 10 minute er moddhe website e boshao. "
-                              "Tumi request na korle ignore koro, kawke code dio na."))
+                        text=(f"🔐 ATLAS পাসওয়ার্ড রিসেট কোড: <code>{item['code']}</code>\n"
+                              "👆 Click to copy\n\n"
+                              "কোডটি ১০ মিনিটের মধ্যে ওয়েবসাইটে বসাও। "
+                              "তুমি রিকোয়েস্ট না করলে উপেক্ষা করো, কাউকে কোড দিও না."),
+                        parse_mode=ParseMode.HTML)
                     done.append(item["id"])
                 except Exception as e:
                     # Do NOT ack a failed send: code stays queued and the
@@ -1577,9 +1579,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             code = None
         await update.message.reply_text(
-            f"🔐 ATLAS password reset code: {code}\n\nCode ta 10 minute er moddhe website e boshao. Tumi request na korle ignore koro, kawke code dio na."
+            f"🔐 ATLAS পাসওয়ার্ড রিসেট কোড: <code>{code}</code>\n👆 Click to copy\n\nকোডটি ১০ মিনিটের মধ্যে ওয়েবসাইটে বসাও। তুমি রিকোয়েস্ট না করলে উপেক্ষা করো, কাউকে কোড দিও না."
             if code else
-            "❌ Reset link ta expired ba bhul. Website er Forgot Password theke Telegram Number diye abar Send koro."
+            "❌ রিসেট লিংকটি মেয়াদোত্তীর্ণ বা ভুল। ওয়েবসাইটের Forgot Password থেকে Telegram নম্বর দিয়ে আবার Send করো.",
+            parse_mode=ParseMode.HTML,
         )
         return
 
