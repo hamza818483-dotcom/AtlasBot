@@ -790,7 +790,7 @@ def _claim_one_queue_row(agent="Muse-01"):
             # phase e type select hoye thakle claim sudhu notes-reader
             # agent er jonno reserve — je claim koreche sei full sesh
             # korbe, haat-bodol na. Onno agent nite parbe sudhu reader
-            # lease (75s, recover backstop) sesh hole. Cache hit hole
+            # lease (50s, recover backstop) sesh hole. Cache hit hole
             # reserve lage na, instant delivery sobar age.
             _reader = row.get('claimed_by')
             if (_reader and _reader != agent
@@ -803,7 +803,7 @@ def _claim_one_queue_row(agent="Muse-01"):
                         ).total_seconds()
                 except Exception:
                     _age = 999
-                if _age < 75:
+                if _age < LEASE_TYPE_SELECTED_S:
                     if not _cached_mcqs_for(row.get('file_unique_id'),
                                             row.get('prompt_type')):
                         reserved = True
@@ -1202,13 +1202,28 @@ async def queue_claim_download(request: Request):
         for r in rows])
     keep = ('id', 'user_id', 'chat_id', 'username', 'first_name', 'kind',
             'file_id', 'file_unique_id', 'prompt_type', 'message_id',
-            'created_at', 'claimed_at', 'retry_count')
+            'created_at', 'claimed_at', 'retry_count', 'phase',
+            'type_selected_at', 'first_claimed_by', 'first_claimed_at',
+            'claim_history')
     out_rows = []
     for row, (image_b64, prefetched), preread_notes in zip(
             rows, images, notes_list):
         out = {k: row.get(k) for k in keep}
         out['is_preread'] = _is_preread(row)
         out['preread_notes'] = preread_notes
+        # TRANSFER (owner 2026-12-31): recover/retry row notun agent
+        # ekbare newly shuru korbe na — ager jon er page-pora data
+        # (notes/image/type/history) instant transfer. Notes thakle
+        # transfer_notes diye soja MCQ, image sudhu notes kom hole.
+        _retry_n = int(row.get('retry_count') or 0)
+        out['is_transfer'] = _retry_n > 0
+        out['transfer_notes'] = preread_notes if _retry_n > 0 else None
+        _hist = row.get('claim_history') or []
+        _prev = None
+        for _e in reversed(_hist if isinstance(_hist, list) else []):
+            if isinstance(_e, dict) and _e.get('agent') and _e.get('agent') != agent:
+                _prev = _e.get('agent'); break
+        out['transfer_from'] = _prev if _retry_n > 0 else None
         # STRICT instruction (owner 2026-12-27): claim manei full
         # dayitto, deadline target 60s, next step clear.
         out['finish_deadline_seconds'] = 60
@@ -1223,6 +1238,13 @@ async def queue_claim_download(request: Request):
             out['instruction'] = ('Ekhoni MCQ baniye eki id te finish '
                                   'pathao. Je claim koreche sei full '
                                   'sesh korbe, haat-bodol na.')
+            if out['is_transfer']:
+                out['instruction'] += (
+                    ' TRANSFER ROW: ager agent er pora data transfer '
+                    'hoye esheche — transfer_notes thakle seta diye '
+                    'soja MCQ banao, page newly poro na; image sudhu '
+                    'notes kom/insufficient hole dekho. Type/history '
+                    'claim ei ache.')
         # Caption usage numbers stashed by bot at enqueue (speed: deliver
         # needs no usage SQL query; absent -> deliver falls back).
         usage = queue_state.get_usage(row['id'])
@@ -1269,10 +1291,10 @@ _RECOVER_GROUP_ID = -1005837164302
 _RECOVER_TOPIC_ID = 27
 
 # Lease (owner 2026-12-30, Queue #66 231s): type-selected working
-# row 75s (finish deadline 60s + margin) — claimer atke gele student
+# row 50s (owner 2026-12-31, 75 theke komano) — claimer atke gele student
 # 180s wait korbe na. Preread/no-type reading 90s (student wait kore
-# na, notes target 20s). Reader-reserve o 75s, recover er sathe match.
-LEASE_TYPE_SELECTED_S = 75
+# na, notes target 20s). Reader-reserve o 50s, recover er sathe match.
+LEASE_TYPE_SELECTED_S = 50
 LEASE_PREREAD_S = 90
 # Type-select grace (owner approved 2026-12-31): student deri kore type
 # select korle reader tokhono page porche — claimed_at purano holeo
@@ -1287,7 +1309,7 @@ def _parse_ts(value):
         return None
 
 def _recover_eligible(row, now):
-    """Working row recover hobe kina. Lease: type-selected 75s,
+    """Working row recover hobe kina. Lease: type-selected 50s,
     preread/no-type 90s (claimed_at theke). Type select er 30s grace:
     oi somoy recover na, alive reader er kaj kere newa hobe na."""
     claimed = _parse_ts(row.get('claimed_at'))
@@ -1299,9 +1321,16 @@ def _recover_eligible(row, now):
              else LEASE_TYPE_SELECTED_S)
     if age < lease:
         return False
+    # Grace 50s lease ke defeat korbe na (owner 2026-12-31): grace
+    # = min(30, lease - type_select_delay), mane deadline kokhono
+    # claimed_at+50s er baire jabe na. Deri type select hole reader
+    # baki somoy tai pabe, extra na.
     type_at = _parse_ts(row.get('type_selected_at'))
-    if type_at is not None and (now - type_at).total_seconds() < TYPE_SELECT_GRACE_S:
-        return False
+    if type_at is not None:
+        delay = max(0.0, (type_at - claimed).total_seconds())
+        grace = min(TYPE_SELECT_GRACE_S, max(0.0, lease - delay))
+        if (now - type_at).total_seconds() < grace:
+            return False
     return True
 
 async def _maybe_recover_on_empty(agent):
@@ -1341,7 +1370,7 @@ def _recover_stuck_rows():
     requeued, failed = [], []
     for row in (r.data or []):
         # Lease + type-select grace: preread/no-type 90s, type-selected
-        # 75s, ar type select er 30s grace e alive reader steal na.
+        # 50s, ar type select er 30s grace e alive reader steal na.
         if not _recover_eligible(row, now):
             continue
         if _is_preread(row) or row.get('phase') == 'reading':
@@ -1426,7 +1455,7 @@ async def _recover_notify(requeued, failed, agent="Muse-01"):
     for row in requeued:
         await _queue_group_notify(
             f"♻️ Queue #{row['id']} stuck chilo — re-queue kora hoyeche "
-            f"(retry {row.get('retry_count')}/3), notun agent claim korbe।")
+            f"(retry {row.get('retry_count')}/3), ager pora data shoho notun agent claim korbe।")
     for row in failed:
         if row.get('message_id'):
             try:
@@ -1447,7 +1476,7 @@ async def _recover_notify(requeued, failed, agent="Muse-01"):
 
 @app.post("/api/queue/recover")
 async def queue_recover(request: Request):
-    """Re-queue stuck rows (type-selected >75s, preread >90s from claim, last safety). Key-protected, throttled 15s."""
+    """Re-queue stuck rows (type-selected >50s, preread >90s from claim, last safety). Key-protected, throttled 15s."""
     import queue_state, time as _time
     global _RECOVER_LAST
     agent = _queue_agent(request.headers.get("x-queue-key", ""))
@@ -1862,7 +1891,7 @@ async def queue_finish(request: Request):
                 # kore haat-bodol gap hobe na. Row working thakbe
                 # eki agent er kache, phase generating, response e
                 # next=mcq_now: agent sathe sathe eki row te MCQ
-                # finish pathabe. Agent chere gele 75s recover
+                # finish pathabe. Agent chere gele 50s recover
                 # backstop ager motoi.
                 _now = datetime.now(timezone.utc).isoformat()
                 upd = {'status': 'working', 'phase': 'generating',
