@@ -1468,7 +1468,10 @@ async def _tg_reset_send_once():
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.post(url, json={"action": "pending-sends", "botToken": BOT_TOKEN})
-            sends = resp.json().get("sends", []) if resp.status_code == 200 else []
+            if resp.status_code != 200:
+                log_error(f"tg reset pending-sends HTTP {resp.status_code}")
+                return -1
+            sends = resp.json().get("sends", [])
             done = []
             for item in sends:
                 try:
@@ -1479,12 +1482,15 @@ async def _tg_reset_send_once():
                               "Tumi request na korle ignore koro, kawke code dio na."))
                     done.append(item["id"])
                 except Exception as e:
+                    # Do NOT ack a failed send: code stays queued and the
+                    # wake retry below tries again (10-min expiry bounds it).
                     log_error(f"tg reset send failed: {e}")
-                    done.append(item["id"])
             if done:
                 await client.post(url, json={"action": "pending-ack", "botToken": BOT_TOKEN, "ids": done})
+            return len(sends) - len(done)
     except Exception as e:
         log_error(f"tg reset wake failed: {e}")
+        return -1
 
 async def _tg_reset_wake():
     """Coalesce wakes: at most one pending-sends call per 2s."""
@@ -1497,7 +1503,13 @@ async def _tg_reset_wake():
         if wait > 0:
             await asyncio.sleep(wait)
         _tg_reset_last_wake = _time.monotonic()
-        await _tg_reset_send_once()
+        # Retry inside this wake only (no polling): covers a transient
+        # Telegram/edge failure so a queued code is not left stranded.
+        for attempt in range(4):
+            remaining = await _tg_reset_send_once()
+            if remaining == 0:
+                break
+            await asyncio.sleep(5 * (attempt + 1))
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = get_user_info(update)
@@ -5667,9 +5679,12 @@ def setup_webhook_route(fastapi_app):
     async def tg_reset_wake(request: Request):
         # Edge calls this only when a reset OTP is queued. No code/chat
         # data in the request; bot fetches via bot-token-proven edge call.
-        if _bot_loop:
+        if _bot_loop and application:
             asyncio.run_coroutine_threadsafe(_tg_reset_wake(), _bot_loop)
-        return PlainTextResponse('OK')
+            return PlainTextResponse('OK')
+        # Not ready yet (cold start): tell edge to retry instead of a
+        # fake OK that would strand the queued code.
+        return PlainTextResponse('NOT_READY', status_code=503)
 
     @fastapi_app.post('/webhook/{token}')
     async def webhook_direct(token: str, request: Request):
