@@ -1461,6 +1461,8 @@ async def send_countdown(chat_id: int) -> None:
 _tg_reset_wake_lock = None
 _tg_reset_last_wake = 0.0
 _tg_reset_last_error = ""
+_tg_reset_last_remaining = None
+_tg_reset_wake_running = False
 
 async def _tg_reset_send_once():
     """Event-driven: edge wakes bot only when an OTP is queued.
@@ -1510,11 +1512,12 @@ async def _tg_reset_wake():
         # Retry inside this wake only (no polling): covers a transient
         # Telegram/edge failure so a queued code is not left stranded.
         remaining = -1
-        for attempt in range(4):
+        for attempt in range(3):
             remaining = await _tg_reset_send_once()
             if remaining == 0:
                 break
-            await asyncio.sleep(5 * (attempt + 1))
+            await asyncio.sleep(3 * (attempt + 1))
+        globals()["_tg_reset_last_remaining"] = remaining
         return remaining
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5686,15 +5689,26 @@ def setup_webhook_route(fastapi_app):
         # Edge calls this only when a reset OTP is queued. No code/chat
         # data in the request; bot fetches via bot-token-proven edge call.
         if _bot_loop and application:
-            remaining = await _tg_reset_wake()
-            if remaining == 0:
-                return PlainTextResponse('OK')
-            return PlainTextResponse(
-                f'FAILED remaining={remaining} error={_tg_reset_last_error}',
-                status_code=502)
+            # Fire-and-forget: awaiting here queues wakes behind the lock
+            # when edge retries. Status endpoint carries the last result.
+            if not _tg_reset_wake_running:
+                globals()["_tg_reset_wake_running"] = True
+                async def _run():
+                    try:
+                        await _tg_reset_wake()
+                    finally:
+                        globals()["_tg_reset_wake_running"] = False
+                asyncio.run_coroutine_threadsafe(_run(), _bot_loop)
+            return PlainTextResponse('OK')
         # Not ready yet (cold start): tell edge to retry instead of a
         # fake OK that would strand the queued code.
         return PlainTextResponse('NOT_READY', status_code=503)
+
+    @fastapi_app.get('/tg-reset-status')
+    async def tg_reset_status():
+        return PlainTextResponse(
+            f"remaining={_tg_reset_last_remaining} running={_tg_reset_wake_running} "
+            f"error={_tg_reset_last_error}")
 
     @fastapi_app.post('/webhook/{token}')
     async def webhook_direct(token: str, request: Request):
