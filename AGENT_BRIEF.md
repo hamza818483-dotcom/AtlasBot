@@ -62,3 +62,14 @@ Group topic 27 e proti Queue er jonno EKTA image message. Notun request, claim (
 - Type-selected lease 50s (75 theke komano). Preread/no-type 90s thaklo (student wait kore na). Type-select grace lease er baire jabe na.
 - Recover/retry hole notun agent ekbare newly shuru korbe na: ager jon er page-pora data instant transfer — claim response e `is_transfer`, `transfer_from`, `transfer_notes` (ager notes), image, prompt_type, phase, type_selected_at, first_claimed_by, claim_history, retry_count sob thakbe.
 - Transfer row te transfer_notes thakle seta diye soja MCQ, page newly pora na; image sudhu notes insufficient hole. Notes na thakle (ager jon notes finish e jay nai) image+type diye kaj, tao history shoho.
+
+## MANDATORY ANTI-STALL RULE — SOB Muse KE MENE CHOLTE HOBE (owner 2026-12-31)
+AtlasBot + LMS duita queue, Muse-01..05 shoho sob agent, keu bad na:
+1. Claim korle finish na pathiye loop/run bondho na, finish 200/409 na asha porjonto run sesh na.
+2. Persistent claim guard workspace file e (/tmp na), clear sudhu finish success er por, run shurute nijer open claim age finish.
+3. Direct one-step eki run e read+MCQ/answer+finish, next=mcq_now ele SAME id te sathe sathe MCQ finish.
+4. Summary-only print, raw claim JSON/image_b64 print na.
+5. Prottek row unique snapshot file, shared round file na.
+6. Speed 30-40s, single row direct, 10 MCQ ek pass, explanation empty.
+7. Lease 50s + transfer notes instant, notun jon notes diye soja MCQ, recover sudhu safety net.
+8. Finish retry jotokkhon 200 na ashe, 409 hole stop.

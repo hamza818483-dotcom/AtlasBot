@@ -171,3 +171,14 @@ Group topic 27 e proti Queue er jonno EKTA image message. Notun request, claim (
 - Type-selected lease 50s (75 theke komano). Preread/no-type 90s thaklo (student wait kore na). Type-select grace lease er baire jabe na.
 - Recover/retry hole notun agent ekbare newly shuru korbe na: ager jon er page-pora data instant transfer — claim response e `is_transfer`, `transfer_from`, `transfer_notes` (ager notes), image, prompt_type, phase, type_selected_at, first_claimed_by, claim_history, retry_count sob thakbe.
 - Transfer row te transfer_notes thakle seta diye soja MCQ, page newly pora na; image sudhu notes insufficient hole. Notes na thakle (ager jon notes finish e jay nai) image+type diye kaj, tao history shoho.
+
+## MANDATORY ANTI-STALL RULE — SOB Muse KE MENE CHOLTE HOBE (owner 2026-12-31)
+Eta AtlasBot + LMS duita queue tei, Muse-01..05 shoho prottek present/future agent er jonno badhyotamulok. Keu bad na.
+1. Claim korle finish na pathiye loop/run bondho na. Finish HTTP 200 (ba duplicate 409) na asha porjonto run sesh na, majhpothe chere dewa na.
+2. Persistent claim guard: claim pelei workspace persistent file e open-claim record (/tmp na), clear sudhu finish success er por. Run shurute nijer open claim age finish, tarpor notun claim.
+3. Direct one-step: eki run e page poro, MCQ/answer banao, finish pathao. next=mcq_now ele SAME id te sathe sathe MCQ finish, guard tokhon clear na.
+4. Summary-only: raw claim JSON/image_b64 tool output e print na, file e save kore choto summary.
+5. Snapshot: prottek row unique snapshot file e, shared round file theke row handle na.
+6. Speed: claimer smoothly 30-40s e sesh korbe. Single row direct main agent, subagent na, 10 MCQ ek pass, explanation empty.
+7. Lease 50s (type-selected) + transfer: atke gele recover e ager pora data (transfer_notes, image, type, history) instant transfer hobe, notun jon notes diye soja MCQ banabe, newly shuru na. Recover sudhu safety net, normal rasta claimer nije sesh.
+8. Finish fail hole claimer nijei retry korbe jotokkhon 200 na ashe, 409 hole theme jabe.
