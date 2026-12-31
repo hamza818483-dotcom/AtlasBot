@@ -1460,6 +1460,7 @@ async def send_countdown(chat_id: int) -> None:
 
 _tg_reset_wake_lock = None
 _tg_reset_last_wake = 0.0
+_tg_reset_last_error = ""
 
 async def _tg_reset_send_once():
     """Event-driven: edge wakes bot only when an OTP is queued.
@@ -1469,6 +1470,7 @@ async def _tg_reset_send_once():
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.post(url, json={"action": "pending-sends", "botToken": BOT_TOKEN})
             if resp.status_code != 200:
+                globals()["_tg_reset_last_error"] = f"pending-sends HTTP {resp.status_code}"
                 log_error(f"tg reset pending-sends HTTP {resp.status_code}")
                 return -1
             sends = resp.json().get("sends", [])
@@ -1484,11 +1486,13 @@ async def _tg_reset_send_once():
                 except Exception as e:
                     # Do NOT ack a failed send: code stays queued and the
                     # wake retry below tries again (10-min expiry bounds it).
+                    globals()["_tg_reset_last_error"] = f"{type(e).__name__}: {e}"[:300]
                     log_error(f"tg reset send failed: {e}")
             if done:
                 await client.post(url, json={"action": "pending-ack", "botToken": BOT_TOKEN, "ids": done})
             return len(sends) - len(done)
     except Exception as e:
+        globals()["_tg_reset_last_error"] = f"{type(e).__name__}: {e}"[:300]
         log_error(f"tg reset wake failed: {e}")
         return -1
 
@@ -1505,11 +1509,13 @@ async def _tg_reset_wake():
         _tg_reset_last_wake = _time.monotonic()
         # Retry inside this wake only (no polling): covers a transient
         # Telegram/edge failure so a queued code is not left stranded.
+        remaining = -1
         for attempt in range(4):
             remaining = await _tg_reset_send_once()
             if remaining == 0:
                 break
             await asyncio.sleep(5 * (attempt + 1))
+        return remaining
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = get_user_info(update)
@@ -5680,8 +5686,12 @@ def setup_webhook_route(fastapi_app):
         # Edge calls this only when a reset OTP is queued. No code/chat
         # data in the request; bot fetches via bot-token-proven edge call.
         if _bot_loop and application:
-            asyncio.run_coroutine_threadsafe(_tg_reset_wake(), _bot_loop)
-            return PlainTextResponse('OK')
+            remaining = await _tg_reset_wake()
+            if remaining == 0:
+                return PlainTextResponse('OK')
+            return PlainTextResponse(
+                f'FAILED remaining={remaining} error={_tg_reset_last_error}',
+                status_code=502)
         # Not ready yet (cold start): tell edge to retry instead of a
         # fake OK that would strand the queued code.
         return PlainTextResponse('NOT_READY', status_code=503)
