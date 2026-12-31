@@ -1477,6 +1477,7 @@ async def _tg_reset_send_once():
                 return -1
             sends = resp.json().get("sends", [])
             done = []
+            blocked = []
             for item in sends:
                 try:
                     await application.bot.send_message(
@@ -1490,6 +1491,15 @@ async def _tg_reset_send_once():
                     # wake retry below tries again (10-min expiry bounds it).
                     globals()["_tg_reset_last_error"] = f"{type(e).__name__}: {e}"[:300]
                     log_error(f"tg reset send failed: {e}")
+                    if "blocked" in str(e).lower() or "forbidden" in str(e).lower():
+                        # Permanent: user blocked the bot. Ack so it stops
+                        # retrying, and tell edge to unlink the chat so the
+                        # next reset goes through the Start-button flow
+                        # (unblock + Start relinks and code lands in chat).
+                        done.append(item["id"])
+                        blocked.append(item["chatId"])
+            if blocked:
+                await client.post(url, json={"action": "delivery-blocked", "botToken": BOT_TOKEN, "chatIds": blocked})
             if done:
                 await client.post(url, json={"action": "pending-ack", "botToken": BOT_TOKEN, "ids": done})
             return len(sends) - len(done)
