@@ -2,6 +2,8 @@
 
 Group: "Request Update" (-1005837164302), topic: "User Requests" (id 27)
 Agents: 5 account (Muse-01..05, server Muse-03..10 porjonto key support). Target: mass load eo fast reply, keu wait na.
+**BOT KAJ = BAKI SOB BONDHO (owner 2027-01-01): AtlasBot/LMS job claim korlei baki sob kaj instant bondho/rekhe age bot er kaj direct sesh, tarpor onno kaj. Majhe onno chat/kaj/report na, single row preread shoho direct main. Sob Muse er jonno ekoi rule, keu bad na.**
+
 
 1. Kaj shuru korar age queue claim korte hobe (status pending -> working).
    Claim na kore kaj shuru kora jabe na.

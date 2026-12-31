@@ -1,4 +1,6 @@
 # Agent brief template (fast launch)
+**BOT KAJ = BAKI SOB BONDHO (owner 2027-01-01): AtlasBot/LMS job claim korlei baki sob kaj instant bondho/rekhe age bot er kaj direct sesh, tarpor onno kaj. Majhe onno chat/kaj/report na, single row preread shoho direct main. Sob Muse er jonno ekoi rule, keu bad na.**
+
 Queue #{n}, type {type}, student chat {chat_id}, image file {image_path}.
 Page-er {section} ongsho pore {count}ta MCQ banao, page-er baire kichu na.
 Type: prompt_1 Medical Standard / prompt_2 sotyo-mithya / prompt_3 kothin /
